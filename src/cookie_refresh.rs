@@ -349,6 +349,25 @@ fn relevant_domain(domain: &str) -> bool {
         })
 }
 
+/// Netscape rows separate fields with tabs, so any ASCII-graphic value is
+/// safe as data. Real Firefox exports store RFC 6265 quoted-string values
+/// (Instagram `th_eu_pref`, for example) whose quotes, commas, backslashes,
+/// and escape sequences are cookie data, not row structure. Unquoted values
+/// keep rejecting the separators that could smuggle another cookie
+/// (`;`, `"`, `\\`); a quoted value may contain any printable ASCII inside
+/// its outer quotes because tabs alone delimit the row.
+fn is_cookie_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_graphic() && byte != b';' && byte != b'"' && byte != b'\\')
+        || (value.len() >= 2
+            && value.starts_with('"')
+            && value.ends_with('"')
+            && value[1..value.len() - 1]
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic()))
+}
+
 fn cookie_fields(row: &str) -> Result<Vec<&str>, ()> {
     let row = row.strip_prefix("#HttpOnly_").unwrap_or(row);
     let fields: Vec<_> = row.split('\t').collect();
@@ -374,9 +393,7 @@ fn cookie_fields(row: &str) -> Result<Vec<&str>, ()> {
         || !fields[5]
             .bytes()
             .all(|byte| byte.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?={}".contains(&byte))
-        || !fields[6]
-            .bytes()
-            .all(|byte| byte.is_ascii_graphic() && !b";\"\\".contains(&byte))
+        || !is_cookie_value(fields[6])
     {
         return Err(());
     }
@@ -938,6 +955,25 @@ mod tests {
             "file:///refresh",
         ] {
             assert!(loopback_url(url).is_err());
+        }
+    }
+
+    #[test]
+    fn quoted_cookie_values_are_accepted_but_separators_are_not() {
+        // Instagram's th_eu_pref uses an RFC 6265 quoted-string value with
+        // commas and octal escapes; the old charset rejected the whole export.
+        // Synthetic value (same shape, no real account data).
+        const QUOTED: &str = "# Netscape HTTP Cookie File\n#HttpOnly_.instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture-ig\n.www.instagram.com\tTRUE\t/\tTRUE\t1735689600\tth_eu_pref\t\"GTN\\05400000000000\\0541000000000:0000aaaaaaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999aaaa\"\n.youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-1PSID\tfixture-yt\n";
+        assert!(validated_rows(QUOTED).is_ok());
+        // Unquoted separators that could smuggle another cookie stay rejected.
+        for invalid in [
+            GOOD.replace("fixture-ig", "a;b=injected"),
+            GOOD.replace("fixture-ig", "a\"b=injected"),
+            GOOD.replace("fixture-ig", "a\\b"),
+            GOOD.replace("fixture-ig", "unbalanced\"quote"),
+            GOOD.replace("fixture-ig", "quote\"inside"),
+        ] {
+            assert!(validated_rows(&invalid).is_err(), "rejected: {invalid}");
         }
     }
 

@@ -1,4 +1,4 @@
-name: Deploy to server
+name: Deploy
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: deploy-server
+  group: deploy
   cancel-in-progress: false
 
 jobs:
@@ -21,7 +21,7 @@ jobs:
       SSH_HOST: ${{ secrets.HOST_ADDR }}
       SSH_USER: ${{ secrets.HOST_USER }}
       SSH_PORT: ${{ secrets.HOST_PORT }}
-      REMOTE_DIR: /home/appuser/fetcher
+      REMOTE_DIR: ${{ secrets.HOST_REMOTE_DIR }}
       PM2_APP: fetcher
       MAX_CONCURRENT_DOWNLOADS: "2"
 
@@ -48,6 +48,7 @@ jobs:
           : "${SSH_USER:?Set the HOST_USER repository secret}"
           : "${SSH_PRIVATE_KEY:?Set the HOST_SSH_PRIVATE_KEY repository secret}"
           : "${SSH_KNOWN_HOSTS:?Set the HOST_KNOWN_HOSTS repository secret}"
+          : "${REMOTE_DIR:?Set the HOST_REMOTE_DIR repository secret}"
           echo "SSH_PORT=${SSH_PORT:-22}" >> "$GITHUB_ENV"
           install -d -m 700 "$HOME/.ssh"
           printf '%s\n' "$SSH_PRIVATE_KEY" > "$HOME/.ssh/id_ed25519"

@@ -14,7 +14,7 @@ Fetcher has two runtime boundaries: `fetcher-bot`, a Rust/Tokio executable using
 
 The bot receives Telegram messages and callbacks, runs yt-dlp subprocesses, prepares media with FFmpeg/ffprobe, and uploads through the Telegram Bot API. Instagram profile enumeration additionally starts a loopback ChromeDriver/headless Chrome session; post photos use yt-dlp metadata with HTTP/page-payload fallbacks. Node and yt-dlp's remote EJS component support YouTube extraction.
 
-The deployment described in README runs the bot on server under PM2. Cookie requests traverse a loopback FRPC STCP visitor, an existing FRPS relay, and the PC FRPC proxy to the loopback Python service. FRP and PM2 configuration is private runtime state, not generated or checked in by this repository.
+The deployment described in README runs the bot on the private deploy target under PM2. Cookie requests traverse a loopback FRPC STCP visitor, an existing FRPS relay, and the PC FRPC proxy to the loopback Python service. FRP and PM2 configuration is private runtime state, not generated or checked in by this repository.
 
 ## Dependency edges
 
@@ -40,7 +40,7 @@ The executable loads `.env` and requires `TG_TOKEN` and a positive integer `MAX_
 
 The local Bot API compose service binds host port 8081 only on loopback, uses `API_ID`/`API_HASH`, and keeps its own Docker volume. Selecting that API for the bot still requires setting `TELOXIDE_API_URL`; running Compose alone does not change the bot's default.
 
-GitHub pushes to `main` and manual workflow dispatch run Python tests, Rust tests, a release build, checksum-verified upload, and PM2 restart on server. Deployment starts the local Bot API, performs a one-time cloud logout guarded by a marker, and restores the previous binary if restart fails or the process immediately exits. This is a process-liveness check, not a live download acceptance test.
+GitHub pushes to `main` and manual workflow dispatch run Python tests, Rust tests, a release build, checksum-verified upload, and PM2 restart on the deploy target (SSH details are repo secrets, not committed). Deployment starts the local Bot API, performs a one-time cloud logout guarded by a marker, and restores the previous binary if restart fails or the process immediately exits. This is a process-liveness check, not a live download acceptance test.
 
 ## Evidence and documentation drift
 

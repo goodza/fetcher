@@ -2,8 +2,9 @@
 
 Rust Telegram media downloader. Requires Rust 1.96 or newer for the locked
 dependencies (`rustup update stable` to update). Run `cargo test --locked`, then
-`cargo build --release --locked`. Pushing `main` runs the server deployment workflow
-and restarts the production bot.
+`cargo build --release --locked`. Pushing `main` runs the deployment workflow
+and restarts the production bot on the private deploy target (SSH details live
+in the `HOST_*` repository secrets; they are never committed).
 
 ## Instagram photos
 
@@ -30,7 +31,7 @@ Sign in again in Firefox when a platform invalidates its session.
 Topology:
 
 ```
-fetcher on server -> 127.0.0.1:19121/refresh (FRPC STCP visitor)
+fetcher on deploy target -> 127.0.0.1:19121/refresh (FRPC STCP visitor)
                 -> existing FRPS :7000 -> FRPC on PC
                 -> 127.0.0.1:19121 (Python webhook) -> Firefox DB + WAL
 ```
@@ -65,13 +66,13 @@ user lingering is enabled. Protected runtime configs are in
 that exact server name and STCP key, binding only `127.0.0.1:19121`.
 Do not change existing FRPC clients or FRPS allowPorts for this tunnel.
 
-### server configuration
+### Deploy target configuration
 
-Set these in `~/fetcher/.env`, retaining all existing entries:
+Set these in `~/fetcher/.env` on the server, retaining all existing entries:
 
 ```dotenv
 COOKIE_REFRESH_URL=http://127.0.0.1:19121/refresh
-COOKIE_REFRESH_TOKEN_FILE=/home/appuser/fetcher/.cookie-refresh-token
+COOKIE_REFRESH_TOKEN_FILE=$HOME/fetcher/.cookie-refresh-token
 ```
 
 Fetcher refreshes before cookie-using work and its startup cookie check.
@@ -97,14 +98,14 @@ A second yt-dlp failure is returned normally: no infinite retry loop.
 
 Unset `COOKIE_REFRESH_URL` to disable automatic refresh entirely.
 
-The server PM2 app `fetcher-cookie-tunnel` runs the STCP visitor with protected
+The PM2 app `fetcher-cookie-tunnel` on the deploy target runs the STCP visitor with protected
 config `~/.config/fetcher-cookie-bridge/visitor.toml`; it is included in `pm2 save`.
 The bot retains its existing PM2 app name `fetcher`.
 
 Manual forced refresh (does not restart the bot):
 
 ```sh
-ssh server 'python3 ~/fetcher/cookie_bridge/refresh.py'
+ssh <deploy-target> 'python3 ~/fetcher/cookie_bridge/refresh.py'
 ```
 
 Failure preserves the old file. A successful export proves transport/file

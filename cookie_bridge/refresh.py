@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-shot server refresh; same private webhook used automatically by fetcher."""
+"""One-shot server-side refresh; same private webhook used automatically by fetcher."""
 import argparse
 import os
 import pathlib

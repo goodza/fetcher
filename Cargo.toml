@@ -9,8 +9,8 @@ teloxide = { version = "0.17.0", features = ["macros"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "process", "sync", "time"] }
 log = "0.4.35"
 pretty_env_logger = "0.5.0"
-regex = "1.13.1"
-uuid = { version = "1.29.0", features = ["v4"] }
+regex = "1.13.2"
+uuid = { version = "1.29.3", features = ["v4"] }
 dotenvy = "0.15.7"
 # Match the reqwest client type used by teloxide 0.17.
 reqwest = "0.12.28"

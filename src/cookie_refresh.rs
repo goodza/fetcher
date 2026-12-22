@@ -123,7 +123,12 @@ pub(super) async fn refresh_if_configured() {
     let Some(config) = configured() else {
         return;
     };
-    match STATE.lock().await.refresh(&config, TIMEOUT).await {
+    let refresh = async { STATE.lock().await.refresh(&config, TIMEOUT).await };
+    let outcome = match crate::cancel::run(refresh).await {
+        Ok(outcome) => outcome,
+        Err(_) => return,
+    };
+    match outcome {
         Some(true) => log::info!("Cookies refreshed from PC webhook"),
         // Never include reqwest errors, endpoint, token path or response contents.
         Some(false) => {
@@ -137,11 +142,14 @@ pub(super) async fn refresh_after_error(started: Instant) -> bool {
     let Some(config) = configured() else {
         return false;
     };
-    STATE
-        .lock()
-        .await
-        .refresh_after_error(&config, TIMEOUT, started)
-        .await
+    let refresh = async {
+        STATE
+            .lock()
+            .await
+            .refresh_after_error(&config, TIMEOUT, started)
+            .await
+    };
+    crate::cancel::run(refresh).await.unwrap_or(false)
 }
 
 /// Shared bounded retry policy for buffered AND progress-streamed yt-dlp commands.
@@ -168,10 +176,14 @@ where
     // Callers have completed normal TTL refresh before entering this wrapper.
     let started = Instant::now();
     let (status, output) = attempt().await?;
-    if status.success() || !use_cookies {
+    if status.success() || !use_cookies || crate::cancel::is_cancelled() {
         return Ok(output);
     }
-    if !refresh(started).await {
+    let refreshed = match crate::cancel::run(refresh(started)).await {
+        Ok(refreshed) => refreshed,
+        Err(_) => return Ok(output),
+    };
+    if !refreshed || crate::cancel::is_cancelled() {
         return Ok(output);
     }
     log::info!("yt-dlp failed; refreshed cookies, retrying once");
@@ -205,15 +217,8 @@ where
         use_cookies,
         || {
             let mut command = command();
-            command.kill_on_drop(true);
             async move {
-                let output = if let Some(deadline) = deadline {
-                    tokio::time::timeout(deadline, command.output())
-                        .await
-                        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??
-                } else {
-                    command.output().await?
-                };
+                let output = crate::process::run_output(&mut command, deadline).await?;
                 Ok((output.status, output))
             }
         },

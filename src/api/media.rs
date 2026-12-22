@@ -144,6 +144,10 @@ struct ProducedFile {
 pub(super) async fn run_job(state: Arc<ApiState>, id: Uuid, request: ValidatedRequest) {
     let work_dir = state.base_dir.join(id.to_string());
     match run_job_inner(&state, id, &request, &work_dir).await {
+        Ok(_files) if crate::cancel::is_cancelled() => {
+            let _ = tokio::fs::remove_dir_all(&work_dir).await;
+            log::info!("Media API job {id} cancelled");
+        }
         Ok(files) => {
             let mut entries = Vec::with_capacity(files.len());
             for file in files {
@@ -167,9 +171,19 @@ pub(super) async fn run_job(state: Arc<ApiState>, id: Uuid, request: ValidatedRe
                     content_type: file.content_type,
                 });
             }
+            if crate::cancel::is_cancelled() {
+                let _ = tokio::fs::remove_dir_all(&work_dir).await;
+                log::info!("Media API job {id} cancelled");
+                return;
+            }
             if mark_job_ready(&state, id, entries) {
                 log::info!("Media API job {id} ready ({})", request.kind.as_str());
             }
+        }
+        Err(_error) if crate::cancel::is_cancelled() => {
+            let _ = tokio::fs::remove_dir_all(&work_dir).await;
+            let _ = mark_job_failed(&state, id, "Download cancelled".into());
+            log::info!("Media API job {id} cancelled");
         }
         Err(error) => {
             let safe_error = sanitize_error(&error);
@@ -185,13 +199,19 @@ async fn run_job_inner(
     request: &ValidatedRequest,
     work_dir: &Path,
 ) -> Result<Vec<ProducedFile>, String> {
-    let permit = state
-        .queue
-        .semaphore
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| "Download queue is unavailable".to_string())?;
+    if crate::cancel::is_cancelled() {
+        return Err("Download cancelled".into());
+    }
+    let permit = tokio::select! {
+        biased;
+        _ = crate::cancel::cancelled() => return Err("Download cancelled".into()),
+        permit = state.queue.semaphore.clone().acquire_owned() => {
+            permit.map_err(|_| "Download queue is unavailable".to_string())?
+        }
+    };
+    if crate::cancel::is_cancelled() {
+        return Err("Download cancelled".into());
+    }
     if !mark_job_downloading(state, id) {
         return Ok(Vec::new());
     }
@@ -343,19 +363,22 @@ async fn download_instagram_photo(
     photo_url: &str,
     path: &Path,
 ) -> Result<(), String> {
-    let response = client
-        .get(photo_url)
-        .header(reqwest::header::REFERER, "https://www.instagram.com/")
-        .send()
-        .await
-        .map_err(|error| format!("Cannot download Instagram photo: {error}"))?;
+    let response = crate::cancel::run(
+        client
+            .get(photo_url)
+            .header(reqwest::header::REFERER, "https://www.instagram.com/")
+            .send(),
+    )
+    .await
+    .map_err(|_| "Download cancelled".to_string())?
+    .map_err(|error| format!("Cannot download Instagram photo: {error}"))?;
     let status = response.status();
     if !status.is_success() {
         return Err(format!("Instagram photo returned HTTP {status}"));
     }
-    let bytes = response
-        .bytes()
+    let bytes = crate::cancel::run(response.bytes())
         .await
+        .map_err(|_| "Download cancelled".to_string())?
         .map_err(|error| format!("Cannot read Instagram photo: {error}"))?;
     tokio::fs::write(path, bytes)
         .await
@@ -483,35 +506,19 @@ async fn download_file(
     format_args: &[&str],
     metadata_args: &[&str],
 ) -> Result<(), String> {
+    if crate::cancel::is_cancelled() {
+        return Err("Download cancelled".into());
+    }
     let use_cookies = crate::should_use_cookies(url);
     if use_cookies {
         crate::cookie_refresh::refresh_if_configured().await;
     }
+    if crate::cancel::is_cancelled() {
+        return Err("Download cancelled".into());
+    }
     let status = crate::cookie_refresh::run_with_retry(use_cookies, || async {
-        let mut command = tokio::process::Command::new("yt-dlp");
-        command
-            .args(format_args)
-            .args(metadata_args)
-            .args([
-                "--no-progress",
-                "--js-runtimes",
-                "node",
-                "--remote-components",
-                "ejs:github",
-                "-o",
-            ])
-            .arg(output.as_os_str())
-            .arg("--")
-            .arg(url);
-        if use_cookies {
-            crate::add_cookie_args(&mut command);
-        }
-        command
-            .kill_on_drop(true)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let status = command
-            .status()
+        let mut command = download_command(url, output, format_args, metadata_args, use_cookies);
+        let status = crate::process::run_status(&mut command)
             .await
             .map_err(|error| format!("Failed to run yt-dlp: {error}"))?;
         Ok::<_, String>((status, status))
@@ -521,6 +528,37 @@ async fn download_file(
         return Err("yt-dlp exited with an error".into());
     }
     Ok(())
+}
+
+fn download_command(
+    url: &str,
+    output: &Path,
+    format_args: &[&str],
+    metadata_args: &[&str],
+    use_cookies: bool,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("yt-dlp");
+    command
+        .args(format_args)
+        .args(metadata_args)
+        .args([
+            "--no-progress",
+            "--js-runtimes",
+            "node",
+            "--remote-components",
+            "ejs:github",
+            "-o",
+        ])
+        .arg(output.as_os_str());
+    if use_cookies {
+        crate::add_cookie_args(&mut command);
+    }
+    command
+        .arg("--")
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command
 }
 
 fn sanitize_error(error: &str) -> String {
@@ -544,6 +582,64 @@ fn sanitize_error(error: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_command_places_cookie_args_before_url_separator() {
+        let output = Path::new("/tmp/fetcher-download-output.mp4");
+        for (use_cookies, expect_cookie_flag) in [(true, true), (false, false)] {
+            let command = download_command(
+                "https://www.youtube.com/shorts/example",
+                output,
+                &["-f", "best"],
+                &["--embed-metadata", "--parse-metadata", "channel:artist"],
+                use_cookies,
+            );
+            let args: Vec<String> = command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let separator = args
+                .iter()
+                .position(|arg| arg == "--")
+                .expect("yt-dlp command must contain -- URL separator");
+            assert_eq!(separator + 2, args.len(), "only URL follows --: {args:?}");
+            assert_eq!(
+                args.last().unwrap(),
+                "https://www.youtube.com/shorts/example"
+            );
+            assert!(
+                args[..separator]
+                    .windows(2)
+                    .any(|pair| pair == ["-o", "/tmp/fetcher-download-output.mp4"]),
+                "output flag missing before --: {args:?}"
+            );
+            for expected in ["-f", "best", "--embed-metadata", "--parse-metadata"] {
+                assert!(
+                    args[..separator].iter().any(|arg| arg == expected),
+                    "missing {expected} before --: {args:?}"
+                );
+            }
+            let cookie_positions: Vec<usize> = args[..separator]
+                .iter()
+                .enumerate()
+                .filter_map(|(index, arg)| {
+                    (arg == "--cookies" || arg == "--cookies-from-browser").then_some(index)
+                })
+                .collect();
+            if expect_cookie_flag {
+                assert_eq!(cookie_positions.len(), 1, "cookie flag missing: {args:?}");
+            } else {
+                assert!(
+                    cookie_positions.is_empty(),
+                    "unexpected cookie flag: {args:?}"
+                );
+            }
+            assert!(!args[..separator]
+                .iter()
+                .any(|arg| arg.contains("www.youtube.com/shorts/example")));
+        }
+    }
 
     #[test]
     fn error_sanitizer_redacts_embedded_urls_and_truncates() {

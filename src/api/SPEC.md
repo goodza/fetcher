@@ -17,7 +17,7 @@ The Rust process serves plain HTTP on a loopback listener only; an external reve
 
 ## HTTP contract
 
-All `/api/v1/*` routes require `Authorization: Bearer <token>`. Missing or wrong tokens return `401` with `WWW-Authenticate: Bearer` and a JSON error body. Tokens come from `MEDIA_API_TOKEN_FILE` (preferred) or `MEDIA_API_TOKEN`, must contain at least 32 ASCII graphic characters, and are compared in constant time. `MEDIA_API_LISTEN_ADDR` defaults to `127.0.0.1:8090`; non-loopback addresses are rejected. Tokens, authorization headers, response bodies, and raw yt-dlp stderr are never logged.
+All `/api/v1/*` routes require `Authorization: Bearer <token>`. Missing or wrong tokens return `401` with `WWW-Authenticate: Bearer` and a JSON error body. Tokens are issued manually by the operator and handed privately to the client; there is no issuance endpoint, self-service flow, or automatic token generation on startup. Tokens come from `MEDIA_API_TOKEN_FILE` (preferred) or `MEDIA_API_TOKEN`, must contain at least 32 ASCII graphic characters, and are compared in constant time. `MEDIA_API_LISTEN_ADDR` defaults to `127.0.0.1:8090`; non-loopback addresses are rejected. Tokens, authorization headers, response bodies, and raw yt-dlp stderr are never logged.
 
 Request and response bodies use JSON; request bodies are bounded to 4 KiB and browser CORS is not enabled.
 
@@ -26,7 +26,7 @@ Request and response bodies use JSON; request bodies are bounded to 4 KiB and br
 - Success is `202 Accepted` with `{"id","status":"queued","status_url"}` and a `Location` header. Errors are `400 invalid_json`, `413 payload_too_large`, `415 unsupported_media_type`, `422 unsupported_url|unsupported_kind|kind_required|language_required|invalid_language`, and `503 too_many_jobs`.
 - `GET /api/v1/downloads/{id}` returns `{"id","status","error","expires_at","files":[{"name","size","content_type","download_url"}]}` with statuses `queued`, `downloading`, `ready`, or `failed`; unknown, expired, and deleted ids return `404 unknown_job`.
 - `GET /api/v1/downloads/{id}/files/{index}` streams a ready file with `Content-Length`, matching `Content-Type`, `Content-Disposition: attachment`, and `Cache-Control: no-store`; otherwise `404 file_not_found`.
-- `DELETE /api/v1/downloads/{id}` cancels active work or removes a terminal job and its files, returning `204`, or `404 unknown_job`.
+- `DELETE /api/v1/downloads/{id}` cancels active work or removes a terminal job and its files, returning `204`, or `404 unknown_job`. Cancelling active work terminates its yt-dlp/ffprobe/ffmpeg process groups and ChromeDriver/browser session (including detached descendants) before the shared permit is released and `204` is returned.
 
 ## Jobs and media production
 

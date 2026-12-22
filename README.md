@@ -29,8 +29,21 @@ MEDIA_API_TOKEN_FILE=$HOME/fetcher/.media-api-token
 MEDIA_API_LISTEN_ADDR=127.0.0.1:8090
 ```
 
-Create the token with `openssl rand -base64 32 > ~/fetcher/.media-api-token`
-and `chmod 600 ~/fetcher/.media-api-token` (or set `MEDIA_API_TOKEN` directly).
+Tokens are issued manually by the operator. The service does not provide a
+token-issuance endpoint, self-service flow, or automatic token generation on
+startup; it only reads the configured token file (preferred) or
+`MEDIA_API_TOKEN`. Generate a random token manually on a trusted machine, for
+example:
+
+```sh
+openssl rand -base64 32 > ~/fetcher/.media-api-token
+chmod 600 ~/fetcher/.media-api-token
+```
+
+Hand the token to the client privately (for example, through an encrypted
+channel or password manager), never in chat, URLs, source control, or logs.
+Never generate or expose a real token while testing. Rotate a token by
+replacing the protected file or environment value and restarting fetcher.
 Without a token the API stays disabled and the Telegram bot behaves as before.
 The API refuses non-loopback bind addresses.
 

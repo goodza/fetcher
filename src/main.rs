@@ -19,7 +19,9 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 mod api;
+mod cancel;
 mod cookie_refresh;
+mod process;
 mod subtitle_ui;
 mod youtube_subtitles;
 
@@ -743,14 +745,14 @@ async fn webdriver_json(
     if let Some(body) = body {
         request = request.json(&body);
     }
-    let response = request
-        .send()
+    let response = cancel::run(request.send())
         .await
+        .map_err(|_| format!("Browser {operation} cancelled"))?
         .map_err(|e| format!("Browser {operation} failed: {e}"))?;
     let status = response.status();
-    let body = response
-        .text()
+    let body = cancel::run(response.text())
         .await
+        .map_err(|_| format!("Cannot read browser {operation} response: cancelled"))?
         .map_err(|e| format!("Cannot read browser {operation} response: {e}"))?;
 
     if !status.is_success() {
@@ -772,6 +774,21 @@ async fn webdriver_json(
         return Err(format!("Browser {operation} failed: {message}"));
     }
     Ok(response)
+}
+
+async fn cleanup_webdriver_session(
+    client: &reqwest::Client,
+    webdriver_url: &str,
+    session_id: &str,
+) {
+    const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+    let request = client.delete(format!("{webdriver_url}/session/{session_id}"));
+    let future = async {
+        let response = request.send().await?;
+        let _ = response.bytes().await?;
+        Ok::<(), reqwest::Error>(())
+    };
+    let _ = tokio::time::timeout(CLEANUP_TIMEOUT, future).await;
 }
 
 fn instagram_webdriver_cookies() -> Vec<serde_json::Value> {
@@ -1074,14 +1091,13 @@ async fn fetch_instagram_photo_with_yt_dlp(url: &str, shortcode: &str) -> Option
                 "1",
                 "--extractor-retries",
                 "1",
-                url,
             ]);
             // Public photo extraction works without a browser session. Use the
             // configured jar if present, but do not require a local browser.
             if cookie_file_path().is_some() {
                 add_cookie_args(&mut cmd);
             }
-            cmd.kill_on_drop(true);
+            cmd.arg("--").arg(url);
             cmd
         },
         cookie_file_path().is_some(),
@@ -1119,17 +1135,17 @@ pub(crate) async fn fetch_instagram_post_photo_urls(
             request = request.header(reqwest::header::COOKIE, cookies);
         }
 
-        let response = request
-            .send()
+        let response = cancel::run(request.send())
             .await
+            .map_err(|_| "Download cancelled".to_string())?
             .map_err(|e| format!("Cannot open Instagram post: {e}"))?;
         let status = response.status();
         if !status.is_success() {
             return Err(format!("Instagram post returned HTTP {status}"));
         }
-        let html = response
-            .text()
+        let html = cancel::run(response.text())
             .await
+            .map_err(|_| "Download cancelled".to_string())?
             .map_err(|e| format!("Cannot read Instagram post: {e}"))?;
         let photos = extract_instagram_post_photo_urls(&html, shortcode);
         if !photos.is_empty() {
@@ -1430,7 +1446,9 @@ async fn scrape_instagram_profile_urls(
             break;
         }
         last_height = height;
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        cancel::run(tokio::time::sleep(Duration::from_millis(1500)))
+            .await
+            .map_err(|_| "Browser scrolling cancelled".to_string())?;
     }
 
     if !reached_end {
@@ -1448,6 +1466,9 @@ pub(crate) async fn gather_instagram_profile_media_urls(
     include_reels: bool,
     include_photos: bool,
 ) -> Result<InstagramProfileMediaUrls, String> {
+    if cancel::is_cancelled() {
+        return Err("Download cancelled".into());
+    }
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
         .map_err(|e| format!("Cannot reserve a ChromeDriver port: {e}"))?;
     let port = listener
@@ -1457,12 +1478,13 @@ pub(crate) async fn gather_instagram_profile_media_urls(
     drop(listener);
 
     let chromedriver = std::env::var("CHROMEDRIVER").unwrap_or_else(|_| "chromedriver".to_string());
-    let mut driver = tokio::process::Command::new(chromedriver)
+    let mut driver_command = tokio::process::Command::new(chromedriver);
+    driver_command
         .arg(format!("--port={port}"))
         .arg("--allowed-ips=127.0.0.1")
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+        .stderr(std::process::Stdio::null());
+    let mut driver = process::GroupedChild::spawn(&mut driver_command)
         .map_err(|e| format!("Cannot start ChromeDriver: {e}"))?;
 
     let webdriver_url = format!("http://127.0.0.1:{port}");
@@ -1471,81 +1493,74 @@ pub(crate) async fn gather_instagram_profile_media_urls(
         .build()
         .map_err(|e| format!("Cannot create browser-control client: {e}"))?;
 
-    let mut ready = false;
-    for _ in 0..50 {
-        if client
-            .get(format!("{webdriver_url}/status"))
-            .send()
-            .await
-            .is_ok_and(|response| response.status().is_success())
-        {
-            ready = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    if !ready {
-        let _ = driver.kill().await;
-        return Err("ChromeDriver did not become ready".into());
-    }
-
-    let mut chrome_args = vec![
-        "--headless=new".to_string(),
-        "--no-sandbox".to_string(),
-        "--disable-dev-shm-usage".to_string(),
-        "--disable-blink-features=AutomationControlled".to_string(),
-        "--window-size=1280,1000".to_string(),
-        "--lang=en-US".to_string(),
-    ];
-    if let Ok(extra_args) = std::env::var("INSTAGRAM_CHROME_ARGS") {
-        chrome_args.extend(extra_args.split_whitespace().map(str::to_string));
-    }
-    let mut chrome_options = serde_json::json!({"args": chrome_args});
-    if let Ok(binary) = std::env::var("CHROME_BINARY") {
-        chrome_options["binary"] = serde_json::Value::String(binary);
-    }
-
-    let session = webdriver_json(
-        &client,
-        reqwest::Method::POST,
-        &format!("{webdriver_url}/session"),
-        Some(serde_json::json!({
-            "capabilities": {
-                "alwaysMatch": {
-                    "browserName": "chrome",
-                    "pageLoadStrategy": "eager",
-                    "goog:chromeOptions": chrome_options,
+    let mut session_id: Option<String> = None;
+    let result = async {
+        let mut ready = false;
+        for _ in 0..50 {
+            match cancel::run(client.get(format!("{webdriver_url}/status")).send()).await {
+                Err(_) => return Err("ChromeDriver startup cancelled".into()),
+                Ok(Ok(response)) if response.status().is_success() => {
+                    ready = true;
+                    break;
                 }
+                Ok(_) => {}
             }
-        })),
-        "session creation",
-    )
-    .await;
-    let session_id = match session {
-        Ok(session) => session
+            cancel::run(tokio::time::sleep(Duration::from_millis(100)))
+                .await
+                .map_err(|_| "ChromeDriver startup cancelled".to_string())?;
+        }
+        if !ready {
+            return Err("ChromeDriver did not become ready".into());
+        }
+
+        let mut chrome_args = vec![
+            "--headless=new".to_string(),
+            "--no-sandbox".to_string(),
+            "--disable-dev-shm-usage".to_string(),
+            "--disable-blink-features=AutomationControlled".to_string(),
+            "--window-size=1280,1000".to_string(),
+            "--lang=en-US".to_string(),
+        ];
+        if let Ok(extra_args) = std::env::var("INSTAGRAM_CHROME_ARGS") {
+            chrome_args.extend(extra_args.split_whitespace().map(str::to_string));
+        }
+        let mut chrome_options = serde_json::json!({"args": chrome_args});
+        if let Ok(binary) = std::env::var("CHROME_BINARY") {
+            chrome_options["binary"] = serde_json::Value::String(binary);
+        }
+
+        let session = webdriver_json(
+            &client,
+            reqwest::Method::POST,
+            &format!("{webdriver_url}/session"),
+            Some(serde_json::json!({
+                "capabilities": {
+                    "alwaysMatch": {
+                        "browserName": "chrome",
+                        "pageLoadStrategy": "eager",
+                        "goog:chromeOptions": chrome_options,
+                    }
+                }
+            })),
+            "session creation",
+        )
+        .await?;
+        let created_session_id = session
             .pointer("/value/sessionId")
             .or_else(|| session.get("sessionId"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
-            .ok_or_else(|| "ChromeDriver returned no session ID".to_string()),
-        Err(error) => Err(error),
-    };
-    let session_id = match session_id {
-        Ok(session_id) => session_id,
-        Err(error) => {
-            let _ = driver.kill().await;
-            return Err(error);
-        }
-    };
+            .ok_or_else(|| "ChromeDriver returned no session ID".to_string())?;
+        session_id = Some(created_session_id);
+        let active_session_id = session_id.as_deref().expect("session id just stored");
 
-    let result = async {
-        initialize_instagram_webdriver_session(&client, &webdriver_url, &session_id).await?;
+        initialize_instagram_webdriver_session(&client, &webdriver_url, active_session_id).await?;
 
         let reels = if include_reels {
             scrape_instagram_profile_urls(
                 &client,
                 &webdriver_url,
-                &session_id,
+                active_session_id,
                 username,
                 InstagramProfilePage::Reels,
             )
@@ -1557,7 +1572,7 @@ pub(crate) async fn gather_instagram_profile_media_urls(
             scrape_instagram_profile_urls(
                 &client,
                 &webdriver_url,
-                &session_id,
+                active_session_id,
                 username,
                 InstagramProfilePage::Photos,
             )
@@ -1569,15 +1584,11 @@ pub(crate) async fn gather_instagram_profile_media_urls(
         Ok(InstagramProfileMediaUrls { reels, posts })
     }
     .await;
-    let _ = webdriver_json(
-        &client,
-        reqwest::Method::DELETE,
-        &format!("{webdriver_url}/session/{session_id}"),
-        None,
-        "session cleanup",
-    )
-    .await;
-    let _ = driver.kill().await;
+
+    if let Some(session_id) = session_id.as_deref() {
+        cleanup_webdriver_session(&client, &webdriver_url, session_id).await;
+    }
+    let _ = driver.kill_and_wait().await;
     result
 }
 
@@ -1598,7 +1609,8 @@ fn json_f64(value: Option<&serde_json::Value>) -> Option<f64> {
 }
 
 async fn probe_reel_media(path: &Path) -> Result<ReelMediaInfo, String> {
-    let output = tokio::process::Command::new("ffprobe")
+    let mut command = tokio::process::Command::new("ffprobe");
+    command
         .args([
             "-v",
             "error",
@@ -1607,8 +1619,8 @@ async fn probe_reel_media(path: &Path) -> Result<ReelMediaInfo, String> {
             "-of",
             "json",
         ])
-        .arg(path)
-        .output()
+        .arg(path);
+    let output = process::run_output(&mut command, None)
         .await
         .map_err(|e| format!("Failed to inspect downloaded Reel: {e}"))?;
 
@@ -1715,8 +1727,9 @@ fn reel_transition_filter(media: &[ReelMediaInfo]) -> Result<String, String> {
 
 pub(crate) async fn concatenate_videos(inputs: &[PathBuf], output: &Path) -> Result<(), String> {
     if inputs.len() == 1 {
-        tokio::fs::copy(&inputs[0], output)
+        cancel::run(tokio::fs::copy(&inputs[0], output))
             .await
+            .map_err(|_| "Download cancelled".to_string())?
             .map_err(|e| format!("Cannot copy the downloaded Reel: {e}"))?;
         return Ok(());
     }
@@ -1732,7 +1745,7 @@ pub(crate) async fn concatenate_videos(inputs: &[PathBuf], output: &Path) -> Res
     for input in inputs {
         command.arg("-i").arg(input);
     }
-    let result = command
+    command
         .arg("-filter_complex")
         .arg(filter)
         .args([
@@ -1754,8 +1767,8 @@ pub(crate) async fn concatenate_videos(inputs: &[PathBuf], output: &Path) -> Res
             "+faststart",
             "-shortest",
         ])
-        .arg(output)
-        .output()
+        .arg(output);
+    let result = process::run_output(&mut command, None)
         .await
         .map_err(|e| format!("Failed to run ffmpeg: {e}"))?;
 
@@ -2280,9 +2293,9 @@ async fn check_cookies() {
                 "--remote-components",
                 "ejs:github",
                 "--verbose",
-                CHECK_URL,
             ]);
             add_cookie_args(&mut cmd);
+            cmd.arg("--").arg(CHECK_URL);
             cmd
         },
         true,
@@ -2386,13 +2399,13 @@ async fn download_progress_attempt(
         "ejs:github",
         "-o",
         output.to_str().unwrap(),
-        url,
     ]);
     // X guest-token extraction works without authentication. Stale browser
     // cookies can instead make its GraphQL endpoint reject the request.
     if should_use_cookies(url) {
         add_cookie_args(&mut cmd);
     }
+    cmd.arg("--").arg(url);
     download_progress_command(cmd, bot, chat_id, msg_id).await
 }
 
@@ -2402,17 +2415,15 @@ async fn download_progress_command(
     chat_id: ChatId,
     msg_id: MessageId,
 ) -> Result<std::process::ExitStatus, String> {
-    cmd.kill_on_drop(true)
-        .stdout(std::process::Stdio::piped())
+    cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to run yt-dlp: {e}"))?;
+    let mut child =
+        process::GroupedChild::spawn(&mut cmd).map_err(|e| format!("Failed to run yt-dlp: {e}"))?;
 
     let extract_notified = Arc::new(AtomicBool::new(false));
 
-    let stderr = child.stderr.take().unwrap();
+    let stderr = child.take_stderr().unwrap();
     let stderr_bot = bot.clone();
     let stderr_extract_notified = Arc::clone(&extract_notified);
     let mut stderr_task = ProgressStderrTask(tokio::spawn(async move {
@@ -2430,7 +2441,7 @@ async fn download_progress_command(
         }
     }));
 
-    let stdout = child.stdout.take().unwrap();
+    let stdout = child.take_stdout().unwrap();
     let mut reader = BufReader::new(stdout).lines();
 
     let progress_re = Regex::new(r"\[download\]\s+(\d+\.?\d*%\s+.*)").unwrap();
@@ -2439,7 +2450,19 @@ async fn download_progress_command(
     let mut last_text = String::new();
     let update_interval = Duration::from_secs(3);
 
-    while let Ok(Some(line)) = reader.next_line().await {
+    loop {
+        let line = tokio::select! {
+            biased;
+            _ = cancel::cancelled() => {
+                child.terminate().await;
+                stderr_task.0.abort();
+                return Err("yt-dlp cancelled".into());
+            }
+            line = reader.next_line() => line,
+        };
+        let Ok(Some(line)) = line else {
+            break;
+        };
         log::info!("[yt-dlp] {}", line);
         if let Some(caps) = progress_re.captures(&line) {
             let progress = caps.get(1).unwrap().as_str().to_string();
@@ -2499,11 +2522,11 @@ async fn fetch_metadata_field(url: &str, field: &str) -> Option<String> {
                 "node",
                 "--remote-components",
                 "ejs:github",
-                url,
             ]);
             if use_cookies {
                 add_cookie_args(&mut cmd);
             }
+            cmd.arg("--").arg(url);
             cmd
         },
         use_cookies,
@@ -2583,7 +2606,8 @@ async fn send_video_with_document_fallback(
 }
 
 async fn probe_stream_codec(path: &Path, stream: &str) -> Result<Option<String>, String> {
-    let output = tokio::process::Command::new("ffprobe")
+    let mut command = tokio::process::Command::new("ffprobe");
+    command
         .args([
             "-v",
             "error",
@@ -2594,8 +2618,8 @@ async fn probe_stream_codec(path: &Path, stream: &str) -> Result<Option<String>,
             "-of",
             "default=noprint_wrappers=1:nokey=1",
         ])
-        .arg(path)
-        .output()
+        .arg(path);
+    let output = process::run_output(&mut command, None)
         .await
         .map_err(|e| format!("Failed to run ffprobe: {e}"))?;
 
@@ -2646,10 +2670,8 @@ pub(crate) async fn prepare_video_for_telegram(path: &Path) -> Result<PathBuf, S
     } else {
         cmd.args(["-c:a", "copy"]);
     }
-    let result = cmd
-        .args(["-movflags", "+faststart"])
-        .arg(&output)
-        .output()
+    cmd.args(["-movflags", "+faststart"]).arg(&output);
+    let result = process::run_output(&mut cmd, None)
         .await
         .map_err(|e| format!("Failed to run ffmpeg: {e}"))?;
 
@@ -2677,7 +2699,8 @@ async fn generate_video_thumbnail(path: &Path) -> Option<PathBuf> {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join(format!("telegram-preview-{}.jpg", Uuid::new_v4()));
-    let result = tokio::process::Command::new("ffmpeg")
+    let mut command = tokio::process::Command::new("ffmpeg");
+    command
         .args(["-y", "-i"])
         .arg(path)
         .args([
@@ -2690,9 +2713,8 @@ async fn generate_video_thumbnail(path: &Path) -> Option<PathBuf> {
             "-q:v",
             "8",
         ])
-        .arg(&thumbnail)
-        .output()
-        .await;
+        .arg(&thumbnail);
+    let result = process::run_output(&mut command, None).await;
 
     match result {
         Ok(output) if output.status.success() => {
@@ -2880,17 +2902,17 @@ async fn split_media(path: &Path, ext: &str, max_size: u64) -> Result<Vec<PathBu
     let num_chunks = chunk_count(file_size, max_size);
 
     // Get total duration via ffprobe
-    let probe = tokio::process::Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            path.to_str().unwrap(),
-        ])
-        .output()
+    let mut probe_command = tokio::process::Command::new("ffprobe");
+    probe_command.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        path.to_str().unwrap(),
+    ]);
+    let probe = process::run_output(&mut probe_command, None)
         .await
         .map_err(|e| format!("Failed to run ffprobe: {e}"))?;
 
@@ -2912,21 +2934,21 @@ async fn split_media(path: &Path, ext: &str, max_size: u64) -> Result<Vec<PathBu
         chunk_duration
     );
 
-    let status = tokio::process::Command::new("ffmpeg")
-        .args([
-            "-i",
-            path.to_str().unwrap(),
-            "-f",
-            "segment",
-            "-segment_time",
-            &format!("{chunk_duration:.2}"),
-            "-c",
-            "copy",
-            "-reset_timestamps",
-            "1",
-            pattern.to_str().unwrap(),
-        ])
-        .status()
+    let mut split_command = tokio::process::Command::new("ffmpeg");
+    split_command.args([
+        "-i",
+        path.to_str().unwrap(),
+        "-f",
+        "segment",
+        "-segment_time",
+        &format!("{chunk_duration:.2}"),
+        "-c",
+        "copy",
+        "-reset_timestamps",
+        "1",
+        pattern.to_str().unwrap(),
+    ]);
+    let status = process::run_status(&mut split_command)
         .await
         .map_err(|e| format!("Failed to run ffmpeg: {e}"))?;
 

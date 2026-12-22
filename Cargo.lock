@@ -477,6 +477,7 @@ dependencies = [
  "axum",
  "dirs",
  "dotenvy",
+ "libc",
  "log",
  "pretty_env_logger",
  "regex",

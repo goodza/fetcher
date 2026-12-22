@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::sync::watch;
 use tokio_util::io::ReaderStream;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod media;
@@ -60,7 +61,8 @@ struct Job {
     expires_at: Option<u64>,
     work_dir: PathBuf,
     files: Vec<FileEntry>,
-    cancel: watch::Sender<bool>,
+    cancel: CancellationToken,
+    done: Option<watch::Receiver<bool>>,
 }
 
 struct ApiState {
@@ -234,7 +236,9 @@ async fn create_download(State(state): State<Arc<ApiState>>, request: Request) -
         log::error!("Media API could not create job directory: {error}");
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
     }
-    let (cancel, cancel_rx) = watch::channel(false);
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let (done_tx, done_rx) = watch::channel(false);
     let job = Job {
         status: JobStatus::Queued,
         error: None,
@@ -242,6 +246,7 @@ async fn create_download(State(state): State<Arc<ApiState>>, request: Request) -
         work_dir: work_dir.clone(),
         files: Vec::new(),
         cancel,
+        done: Some(done_rx),
     };
     if !insert_job(&state, id, job) {
         let _ = tokio::fs::remove_dir_all(&work_dir).await;
@@ -250,13 +255,8 @@ async fn create_download(State(state): State<Arc<ApiState>>, request: Request) -
 
     let task_state = Arc::clone(&state);
     tokio::spawn(async move {
-        tokio::select! {
-            _ = media::run_job(task_state, id, validated) => {}
-            _ = wait_for_cancel(cancel_rx) => {
-                log::info!("Media API job {id} cancelled");
-                let _ = tokio::fs::remove_dir_all(&work_dir).await;
-            }
-        }
+        crate::cancel::scope(task_cancel, media::run_job(task_state, id, validated)).await;
+        let _ = done_tx.send(true);
     });
 
     let status_url = format!("/api/v1/downloads/{id}");
@@ -270,17 +270,6 @@ async fn create_download(State(state): State<Arc<ApiState>>, request: Request) -
         response.headers_mut().insert(header::LOCATION, location);
     }
     response
-}
-
-async fn wait_for_cancel(mut receiver: watch::Receiver<bool>) {
-    if *receiver.borrow() {
-        return;
-    }
-    while receiver.changed().await.is_ok() {
-        if *receiver.borrow() {
-            return;
-        }
-    }
 }
 
 async fn get_download(
@@ -390,7 +379,16 @@ async fn delete_download(
     let Some(job) = job else {
         return error_response(StatusCode::NOT_FOUND, "unknown_job");
     };
-    let _ = job.cancel.send(true);
+    job.cancel.cancel();
+    if let Some(mut done) = job.done {
+        if !*done.borrow() {
+            while done.changed().await.is_ok() {
+                if *done.borrow() {
+                    break;
+                }
+            }
+        }
+    }
     let _ = tokio::fs::remove_dir_all(&job.work_dir).await;
     log::info!("Media API job {id} deleted");
     StatusCode::NO_CONTENT.into_response()
@@ -634,7 +632,6 @@ mod tests {
         std::fs::create_dir_all(&work_dir).unwrap();
         let path = work_dir.join("video.mp4");
         std::fs::write(&path, bytes).unwrap();
-        let (cancel, _receiver) = watch::channel(false);
         state.jobs.lock().unwrap().insert(
             id,
             Job {
@@ -648,21 +645,22 @@ mod tests {
                     size: bytes.len() as u64,
                     content_type: "video/mp4",
                 }],
-                cancel,
+                cancel: CancellationToken::new(),
+                done: None,
             },
         );
         id
     }
 
     fn dummy_job(base_dir: &Path, id: Uuid) -> Job {
-        let (cancel, _receiver) = watch::channel(false);
         Job {
             status: JobStatus::Queued,
             error: None,
             expires_at: None,
             work_dir: base_dir.join(id.to_string()),
             files: Vec::new(),
-            cancel,
+            cancel: CancellationToken::new(),
+            done: None,
         }
     }
 
@@ -1080,7 +1078,6 @@ mod tests {
         let id = Uuid::new_v4();
         let work_dir = state.base_dir.join(id.to_string());
         std::fs::create_dir_all(&work_dir).unwrap();
-        let (cancel, _receiver) = watch::channel(false);
         state.jobs.lock().unwrap().insert(
             id,
             Job {
@@ -1089,7 +1086,8 @@ mod tests {
                 expires_at: Some(now_secs().saturating_sub(1)),
                 work_dir: work_dir.clone(),
                 files: Vec::new(),
-                cancel,
+                cancel: CancellationToken::new(),
+                done: None,
             },
         );
         let app = router(Arc::clone(&state));
@@ -1127,5 +1125,490 @@ mod tests {
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response_json(response).await["error"], "too_many_jobs");
         let _ = std::fs::remove_dir_all(base_dir);
+    }
+
+    #[cfg(unix)]
+    mod process_cancellation {
+        use super::*;
+        use std::ffi::OsString;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+        use std::thread;
+        use tower::ServiceExt;
+
+        static ENV_LOCK: StdMutex<()> = StdMutex::new(());
+
+        struct EnvVarGuard {
+            key: &'static str,
+            old: Option<OsString>,
+        }
+
+        impl EnvVarGuard {
+            fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+                let old = std::env::var_os(key);
+                std::env::set_var(key, value);
+                Self { key, old }
+            }
+
+            fn remove(key: &'static str) -> Self {
+                let old = std::env::var_os(key);
+                std::env::remove_var(key);
+                Self { key, old }
+            }
+        }
+
+        impl Drop for EnvVarGuard {
+            fn drop(&mut self) {
+                match &self.old {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
+        struct TempDir(PathBuf);
+
+        impl TempDir {
+            fn new(label: &str) -> Self {
+                let path = std::env::temp_dir()
+                    .join(format!("fetcher-api-cancel-{label}-{}", Uuid::new_v4()));
+                std::fs::create_dir_all(&path).unwrap();
+                Self(path)
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn shell_quote(path: &Path) -> String {
+            format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+        }
+
+        fn write_script(path: &Path, body: &str) {
+            std::fs::write(path, body).unwrap();
+            let mut permissions = std::fs::metadata(path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(path, permissions).unwrap();
+        }
+
+        fn blocking_script(pid_file: &Path, child_file: &Path) -> String {
+            format!(
+                "#!/bin/sh\necho $$ > {}\nsleep 60 &\necho $! > {}\nwait\n",
+                shell_quote(pid_file),
+                shell_quote(child_file)
+            )
+        }
+
+        fn prepend_path(bin: &Path) -> EnvVarGuard {
+            let old = std::env::var_os("PATH").unwrap_or_default();
+            let mut paths = vec![bin.to_path_buf()];
+            paths.extend(std::env::split_paths(&old));
+            EnvVarGuard::set("PATH", std::env::join_paths(paths).unwrap())
+        }
+
+        async fn wait_for_value(path: &Path) -> String {
+            for _ in 0..300 {
+                if let Ok(contents) = tokio::fs::read_to_string(path).await {
+                    let value = contents.trim();
+                    if !value.is_empty() {
+                        return value.to_string();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("timed out waiting for {}", path.display());
+        }
+
+        fn process_running(pid: u32) -> bool {
+            if pid == 0 {
+                return false;
+            }
+            if unsafe { libc::kill(pid as i32, 0) } != 0 {
+                return false;
+            }
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                if let Some(end) = stat.rfind(')') {
+                    if let Some(state) = stat[end + 1..].split_whitespace().next() {
+                        if matches!(state, "Z" | "X") {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        }
+
+        async fn wait_terminated(pid: u32) {
+            for _ in 0..300 {
+                if !process_running(pid) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("process {pid} was not terminated");
+        }
+
+        fn post_body(url: &str, kind: Option<&str>) -> String {
+            let mut body = serde_json::json!({ "url": url });
+            if let Some(kind) = kind {
+                body["kind"] = serde_json::Value::String(kind.to_string());
+            }
+            body.to_string()
+        }
+
+        async fn create_job(app: &axum::Router, url: &str, kind: Option<&str>) -> (String, String) {
+            let request = api_request(
+                Method::POST,
+                "/api/v1/downloads",
+                Some(TOKEN),
+                Some("application/json"),
+                &post_body(url, kind),
+            );
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            let body = response_json(response).await;
+            let id = body["id"].as_str().unwrap().to_string();
+            (id, location)
+        }
+
+        async fn delete_job(app: &axum::Router, location: &str) -> Response {
+            app.clone()
+                .oneshot(api_request(Method::DELETE, location, Some(TOKEN), None, ""))
+                .await
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn delete_cancels_active_yt_dlp_group_and_releases_permit() {
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            let dir = TempDir::new("ytdlp");
+            let bin = dir.0.join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            let pid_file = dir.0.join("yt-dlp.pid");
+            let child_file = dir.0.join("yt-dlp-child.pid");
+            write_script(
+                &bin.join("yt-dlp"),
+                &blocking_script(&pid_file, &child_file),
+            );
+            let _path = prepend_path(&bin);
+            let _refresh = EnvVarGuard::remove("COOKIE_REFRESH_URL");
+            let _refresh_token = EnvVarGuard::remove("COOKIE_REFRESH_TOKEN_FILE");
+            let (state, base_dir) = test_state();
+            let app = router(Arc::clone(&state));
+
+            let (id, location) = create_job(&app, "https://youtu.be/abc123", None).await;
+            let pid = wait_for_value(&pid_file).await.parse::<u32>().unwrap();
+            let child = wait_for_value(&child_file).await.parse::<u32>().unwrap();
+            assert!(process_running(pid));
+            assert!(process_running(child));
+            assert_eq!(state.queue.semaphore.available_permits(), 0);
+
+            let deleted = delete_job(&app, &location).await;
+            assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+            wait_terminated(pid).await;
+            wait_terminated(child).await;
+            assert_eq!(state.queue.semaphore.available_permits(), 1);
+            assert!(!base_dir.join(&id).exists());
+            assert!(state.jobs.lock().unwrap().is_empty());
+            let _ = std::fs::remove_dir_all(base_dir);
+        }
+
+        #[tokio::test]
+        async fn delete_cancels_ffprobe_and_ffmpeg_groups() {
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            for stage in ["ffprobe", "ffmpeg"] {
+                let dir = TempDir::new(stage);
+                let bin = dir.0.join("bin");
+                std::fs::create_dir(&bin).unwrap();
+                let pid_file = dir.0.join("blocked.pid");
+                let child_file = dir.0.join("blocked-child.pid");
+                write_script(&bin.join("yt-dlp"), "#!/bin/sh\nexit 0\n");
+                if stage == "ffprobe" {
+                    write_script(
+                        &bin.join("ffprobe"),
+                        &blocking_script(&pid_file, &child_file),
+                    );
+                } else {
+                    write_script(
+                        &bin.join("ffprobe"),
+                        "#!/bin/sh\nprintf 'h264\\n'\nexit 0\n",
+                    );
+                    write_script(
+                        &bin.join("ffmpeg"),
+                        &blocking_script(&pid_file, &child_file),
+                    );
+                }
+                let path_guard = prepend_path(&bin);
+                let _refresh = EnvVarGuard::remove("COOKIE_REFRESH_URL");
+                let _refresh_token = EnvVarGuard::remove("COOKIE_REFRESH_TOKEN_FILE");
+                let (state, base_dir) = test_state();
+                let app = router(Arc::clone(&state));
+
+                let (id, location) = create_job(&app, "https://youtu.be/ff123", None).await;
+                let pid = wait_for_value(&pid_file).await.parse::<u32>().unwrap();
+                let child = wait_for_value(&child_file).await.parse::<u32>().unwrap();
+                assert!(process_running(pid), "{stage} leader not running");
+                assert!(process_running(child), "{stage} descendant not running");
+                assert_eq!(state.queue.semaphore.available_permits(), 0);
+
+                let deleted = delete_job(&app, &location).await;
+                assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+                wait_terminated(pid).await;
+                wait_terminated(child).await;
+                assert_eq!(state.queue.semaphore.available_permits(), 1);
+                assert!(!base_dir.join(&id).exists());
+                let _ = std::fs::remove_dir_all(base_dir);
+                drop(path_guard);
+            }
+        }
+
+        fn fake_driver_script(
+            port_file: &Path,
+            pid_file: &Path,
+            child_file: &Path,
+            detached: bool,
+        ) -> String {
+            if detached {
+                format!(
+                    "#!/bin/sh\nport=\"${{1#--port=}}\"\nprintf '%s\\n' \"$port\" > {}\necho $$ > {}\nsetsid sh -c 'echo $$ > {}; exec sleep 60' &\nwhile true; do sleep 1; done\n",
+                    shell_quote(port_file),
+                    shell_quote(pid_file),
+                    shell_quote(child_file)
+                )
+            } else {
+                format!(
+                    "#!/bin/sh\nport=\"${{1#--port=}}\"\nprintf '%s\\n' \"$port\" > {}\necho $$ > {}\nsleep 60 &\necho $! > {}\nwait\n",
+                    shell_quote(port_file),
+                    shell_quote(pid_file),
+                    shell_quote(child_file)
+                )
+            }
+        }
+
+        struct FakeWebDriver {
+            stop: StdArc<AtomicBool>,
+            handle: Option<thread::JoinHandle<()>>,
+        }
+
+        impl FakeWebDriver {
+            fn start(
+                listener: TcpListener,
+                detached_child_file: PathBuf,
+                execute_count: StdArc<AtomicUsize>,
+                delete_seen: StdArc<AtomicBool>,
+            ) -> Self {
+                listener.set_nonblocking(true).unwrap();
+                let stop = StdArc::new(AtomicBool::new(false));
+                let thread_stop = StdArc::clone(&stop);
+                let thread_execute = StdArc::clone(&execute_count);
+                let thread_delete = StdArc::clone(&delete_seen);
+                let handle = thread::spawn(move || {
+                    while !thread_stop.load(AtomicOrdering::SeqCst) {
+                        match listener.accept() {
+                            Ok((stream, _)) => handle_webdriver_request(
+                                stream,
+                                &detached_child_file,
+                                &thread_execute,
+                                &thread_delete,
+                            ),
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+                Self {
+                    stop,
+                    handle: Some(handle),
+                }
+            }
+        }
+
+        impl Drop for FakeWebDriver {
+            fn drop(&mut self) {
+                self.stop.store(true, AtomicOrdering::SeqCst);
+                if let Some(handle) = self.handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+
+        fn handle_webdriver_request(
+            mut stream: TcpStream,
+            detached_child_file: &Path,
+            execute_count: &AtomicUsize,
+            delete_seen: &AtomicBool,
+        ) {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                return;
+            }
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("");
+            let mut content_length = 0_usize;
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_length > 0 {
+                let mut body = vec![0_u8; content_length];
+                let _ = reader.read_exact(&mut body);
+            }
+            let response_body = if method == "GET" && path == "/status" {
+                r#"{"value":{"ready":true}}"#
+            } else if method == "POST" && path == "/session" {
+                r#"{"value":{"sessionId":"detached-session"}}"#
+            } else if method == "POST" && path.ends_with("/execute/sync") {
+                execute_count.fetch_add(1, AtomicOrdering::SeqCst);
+                r#"{"value":{"urls":[],"height":1000,"text":"","pageUrl":"https://www.instagram.com/example/reels/"}}"#
+            } else if method == "DELETE" && path == "/session/detached-session" {
+                delete_seen.store(true, AtomicOrdering::SeqCst);
+                if let Ok(contents) = std::fs::read_to_string(detached_child_file) {
+                    if let Ok(pid) = contents.trim().parse::<i32>() {
+                        if pid > 0 {
+                            unsafe {
+                                libc::kill(pid, libc::SIGKILL);
+                            }
+                        }
+                    }
+                }
+                r#"{"value":null}"#
+            } else {
+                r#"{"value":null}"#
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+
+        #[tokio::test]
+        async fn delete_cancels_profile_job_during_driver_startup() {
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            let dir = TempDir::new("driver-startup");
+            let port_file = dir.0.join("port");
+            let pid_file = dir.0.join("driver.pid");
+            let child_file = dir.0.join("browser.pid");
+            let driver = dir.0.join("chromedriver");
+            write_script(
+                &driver,
+                &fake_driver_script(&port_file, &pid_file, &child_file, false),
+            );
+            let _driver_env = EnvVarGuard::set("CHROMEDRIVER", &driver);
+            let _refresh = EnvVarGuard::remove("COOKIE_REFRESH_URL");
+            let _refresh_token = EnvVarGuard::remove("COOKIE_REFRESH_TOKEN_FILE");
+            let (state, base_dir) = test_state();
+            let app = router(Arc::clone(&state));
+
+            let (id, location) = create_job(
+                &app,
+                "https://www.instagram.com/kolka_elf",
+                Some("profile_reels"),
+            )
+            .await;
+            let _port = wait_for_value(&port_file).await;
+            let pid = wait_for_value(&pid_file).await.parse::<u32>().unwrap();
+            let child = wait_for_value(&child_file).await.parse::<u32>().unwrap();
+            assert!(process_running(pid));
+            assert!(process_running(child));
+
+            let deleted = delete_job(&app, &location).await;
+            assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+            wait_terminated(pid).await;
+            wait_terminated(child).await;
+            assert_eq!(state.queue.semaphore.available_permits(), 1);
+            assert!(!base_dir.join(&id).exists());
+            let _ = std::fs::remove_dir_all(base_dir);
+        }
+
+        #[tokio::test]
+        async fn delete_cancels_active_profile_scrape_and_deletes_detached_session() {
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            let dir = TempDir::new("driver-scrape");
+            let port_file = dir.0.join("port");
+            let pid_file = dir.0.join("driver.pid");
+            let child_file = dir.0.join("browser.pid");
+            let driver = dir.0.join("chromedriver");
+            write_script(
+                &driver,
+                &fake_driver_script(&port_file, &pid_file, &child_file, true),
+            );
+            let _driver_env = EnvVarGuard::set("CHROMEDRIVER", &driver);
+            let _refresh = EnvVarGuard::remove("COOKIE_REFRESH_URL");
+            let _refresh_token = EnvVarGuard::remove("COOKIE_REFRESH_TOKEN_FILE");
+            let (state, base_dir) = test_state();
+            let app = router(Arc::clone(&state));
+
+            let (id, location) = create_job(
+                &app,
+                "https://www.instagram.com/kolka_elf",
+                Some("profile_reels"),
+            )
+            .await;
+            let port: u16 = wait_for_value(&port_file).await.parse().unwrap();
+            let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let driver_pid = wait_for_value(&pid_file).await.parse::<u32>().unwrap();
+            let child = wait_for_value(&child_file).await.parse::<u32>().unwrap();
+            let execute_count = StdArc::new(AtomicUsize::new(0));
+            let delete_seen = StdArc::new(AtomicBool::new(false));
+            let server = FakeWebDriver::start(
+                listener,
+                child_file.clone(),
+                StdArc::clone(&execute_count),
+                StdArc::clone(&delete_seen),
+            );
+            for _ in 0..200 {
+                if execute_count.load(AtomicOrdering::SeqCst) > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                execute_count.load(AtomicOrdering::SeqCst) > 0,
+                "profile scraper never reached active scrolling"
+            );
+            assert!(process_running(driver_pid));
+            assert!(process_running(child));
+
+            let deleted = delete_job(&app, &location).await;
+            assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+            wait_terminated(driver_pid).await;
+            wait_terminated(child).await;
+            assert!(
+                delete_seen.load(AtomicOrdering::SeqCst),
+                "active WebDriver session was not deleted during cleanup"
+            );
+            assert_eq!(state.queue.semaphore.available_permits(), 1);
+            assert!(!base_dir.join(&id).exists());
+            drop(server);
+            let _ = std::fs::remove_dir_all(base_dir);
+        }
     }
 }

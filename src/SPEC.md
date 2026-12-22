@@ -51,7 +51,7 @@ One async mutex serializes refreshes across callers. A success is cached for ten
 
 Validate Netscape syntax, scope flags, relevant domains, and both nonempty login-cookie classes before installation. Cookie values are tab-delimited row data, not Set-Cookie syntax: quoted-string values (outer quotes with any printable ASCII inside, as Firefox exports for Instagram `th_eu_pref`) are accepted, while unquoted values still reject `;`, `"`, and `\\` separators; control characters and NUL are rejected everywhere. This response validation is not a platform-authentication or expiry-validity check. Preserve validated unrelated-provider rows in the existing jar, replace old Instagram/YouTube/Google rows, and atomically rename a synchronized mode-600 sibling file on Unix. A malformed existing jar can also block replacement; rejection leaves it unchanged.
 
-After an actual unsuccessful cookie-using yt-dlp exit, retry the same operation at most once and only after a successful forced refresh. Spawn/read/wait errors, timeouts, FFmpeg failures, and Telegram upload failures do not trigger that retry. Progress subprocesses are killed on drop; the stderr task is drained briefly or aborted before retry so stale progress cannot edit the next attempt's status.
+After an actual unsuccessful cookie-using yt-dlp exit, retry the same operation at most once and only after a successful forced refresh. Spawn/read/wait errors, timeouts, FFmpeg failures, and Telegram upload failures do not trigger that retry. External commands run in dedicated child process groups; command timeouts and cooperative API cancellation terminate the process group and Linux descendants, delete an active WebDriver session before killing ChromeDriver/browser processes, and reap the leader before the API releases its shared permit. Progress subprocesses are killed on drop; the stderr task is drained briefly or aborted before retry so stale progress cannot edit the next attempt's status.
 
 ## Diagnostics and known limitations
 
@@ -59,10 +59,12 @@ Append timestamp, media kind, Telegram user ID, and submitted URL to local `down
 
 Startup performs a real YouTube cookie check before Telegram dispatch; a failed check is logged/optionally alerted but does not itself abort startup. **Confirmed limitation:** ordinary metadata/download commands, startup probing, and FFmpeg work have no overall deadlines, although some specific operations do. The active-job cap does not bound disk use, waiting work, or total runtime.
 
+**Confirmed limitation:** descendant termination beyond a command's process group uses a Linux `/proc` scan; other platforms rely on process groups and direct-child termination. Active WebDriver session cleanup is bounded to five seconds before the process tree is killed.
+
 **Unconfirmed limitation acceptance:** platform behavior/session validity still needs live verification; live extraction/bridge tests are ignored by default. Fixture tests do not establish that real links currently work.
 
 **Unconfirmed limitation acceptance:** delivery can partially succeed, duration-based splitting can reject an oversized result, and some failure/cancellation paths can leave temporary artifacts (for example, an early audio-chunk upload failure exits before chunk cleanup). These observations are not accepted reliability guarantees or newly scheduled work.
 
 ## Verification boundary
 
-Rust unit/local-HTTP tests cover routing, menus, queue admission, formats, refresh validation/coalescing/retry, and subtitle selection/output. FFmpeg status/conversion tests are ignored by default but can run locally without Telegram. Live tests require separate explicit selection and runtime prerequisites; never start a real bot poller merely to validate this spec.
+Rust unit/local-HTTP tests cover routing, menus, queue admission, formats, refresh validation/coalescing/retry, subtitle selection/output, and offline cancellation using fake commands (process-group and descendant termination, WebDriver session deletion, and shared-permit release). FFmpeg status/conversion tests are ignored by default but can run locally without Telegram. Live tests require separate explicit selection and runtime prerequisites; never start a real bot poller merely to validate this spec.

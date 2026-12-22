@@ -20,7 +20,7 @@ The deployment described in README runs the bot on the private deploy target und
 
 - The bot optionally calls the cookie bridge over authenticated HTTP; the bridge reads Firefox SQLite state and has no dependency on Telegram or the Rust executable. The one-shot Python client uses the same endpoint independently of the bot.
 - Inside the bot, the media API shares root URL matching, cookie refresh, media helpers, and the download semaphore, and delivers files over HTTP rather than Telegram. Its external contract belongs to `fetcher-media-api`.
-- Inside the bot, the root orchestration owns menus, the shared job semaphore, Telegram delivery, and media subprocesses. Subtitle UI uses that shared orchestration and the subtitle backend; the backend uses cookie policy/refresh helpers, not Telegram delivery.
+- Inside the bot, the root orchestration owns menus, the shared job semaphore, Telegram delivery, and media subprocesses. Subtitle UI uses that shared orchestration and the subtitle backend; the backend uses cookie policy/refresh helpers, not Telegram delivery. External commands execute in dedicated process groups so timeout/cancellation cleanup can terminate descendants and reap leaders before shared work is released.
 - The refresh client uses the root cookie-path lookup and HTTP/filesystem operations, not Telegram. Retry wrappers are shared by buffered yt-dlp commands and progress-streamed downloads.
 
 These are observed call boundaries, not independently packaged libraries or compiler-enforced architectural layers. The Rust components stay in one `fetcher-bot` spec because they share root-owned state and helpers, except for the externally visible media API contract captured by `fetcher-media-api`; directory/file count does not define extra spec nodes.
@@ -37,7 +37,7 @@ Credential export is opt-in, private, bounded, and fail-open for downloading. Th
 
 ## Configuration and delivery
 
-The executable loads `.env` and requires `TG_TOKEN` and a positive integer `MAX_CONCURRENT_DOWNLOADS`. `TELOXIDE_API_URL` defaults to Telegram's cloud API. `COOKIE_REFRESH_URL` enables automatic refresh; `COOKIE_REFRESH_TOKEN_FILE` supplies its bearer token. `ALERT_URL` enables optional error alerts. Browser overrides are `CHROMEDRIVER`, `CHROME_BINARY`, and whitespace-split `INSTAGRAM_CHROME_ARGS`. The media API is disabled unless `MEDIA_API_TOKEN_FILE` or `MEDIA_API_TOKEN` is set; `MEDIA_API_LISTEN_ADDR` defaults to `127.0.0.1:8090` and must be loopback.
+The executable loads `.env` and requires `TG_TOKEN` and a positive integer `MAX_CONCURRENT_DOWNLOADS`. `TELOXIDE_API_URL` defaults to Telegram's cloud API. `COOKIE_REFRESH_URL` enables automatic refresh; `COOKIE_REFRESH_TOKEN_FILE` supplies its bearer token. `ALERT_URL` enables optional error alerts. Browser overrides are `CHROMEDRIVER`, `CHROME_BINARY`, and whitespace-split `INSTAGRAM_CHROME_ARGS`. The media API is disabled unless `MEDIA_API_TOKEN_FILE` or `MEDIA_API_TOKEN` is set; `MEDIA_API_LISTEN_ADDR` defaults to `127.0.0.1:8090` and must be loopback. API tokens are issued manually by the operator and handed privately to the client; the executable only reads the configured file or environment value and exposes no issuance endpoint, self-service flow, or startup token generation.
 
 The local Bot API compose service binds host port 8081 only on loopback, uses `API_ID`/`API_HASH`, and keeps its own Docker volume. Selecting that API for the bot still requires setting `TELOXIDE_API_URL`; running Compose alone does not change the bot's default.
 

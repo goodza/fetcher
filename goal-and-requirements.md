@@ -30,7 +30,7 @@ Request logging and optional error alerts exist for operational troubleshooting 
 
 ## Scope boundaries
 
-The cookie bridge copies sessions; it neither signs in nor renews expired platform sessions. Its private transport and credential-handling contract belongs to `fetcher-cookie-bridge`. The media API is single-token and limited to the supported links above; it is not a public general-purpose URL download service, and its contract belongs to `fetcher-media-api`.
+The cookie bridge copies sessions; it neither signs in nor renews expired platform sessions. Its private transport and credential-handling contract belongs to `fetcher-cookie-bridge`. The media API is single-token and limited to the supported links above; it is not a public general-purpose URL download service, and its contract belongs to `fetcher-media-api`. API tokens are issued manually by the operator and handed privately to the client; fetcher provides no token-issuance endpoint, self-service flow, or automatic token generation on startup.
 
 **Unconfirmed scope inference:** the shipped Telegram bot, media API, and cookie bridge define the product documented here; the local Android share implementation plan is input, not an implemented capability or an adopted requirement. No broader exclusion of companion clients or additional platforms is established.
 

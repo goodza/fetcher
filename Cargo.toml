@@ -6,7 +6,7 @@ rust-version = "1.96"
 
 [dependencies]
 teloxide = { version = "0.17.0", features = ["macros"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "process", "sync", "time"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "process", "sync", "time"] }
 log = "0.4.35"
 pretty_env_logger = "0.6.0"
 regex = "1.13.2"
@@ -15,4 +15,11 @@ dotenvy = "0.15.7"
 # Match the reqwest client type used by teloxide 0.17.
 reqwest = "0.12.28"
 dirs = "7.0.0"
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+axum = "0.8.9"
+tokio-util = { version = "0.7.20", features = ["io"] }
+subtle = "2.6.1"
+
+[dev-dependencies]
+tower = { version = "0.5.3", features = ["util"] }

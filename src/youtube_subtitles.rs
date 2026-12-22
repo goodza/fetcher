@@ -10,14 +10,14 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(90);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Clone, Debug)]
-pub(super) struct SubtitleTrack {
+pub(crate) struct SubtitleTrack {
     // Keep yt-dlp's actual key (including -orig) for exact selection at download time.
-    pub(super) language: String,
-    pub(super) name: String,
-    pub(super) automatic: bool,
+    pub(crate) language: String,
+    pub(crate) name: String,
+    pub(crate) automatic: bool,
 }
 
-pub(super) async fn available_tracks(url: &str) -> Result<Vec<SubtitleTrack>, String> {
+pub(crate) async fn available_tracks(url: &str) -> Result<Vec<SubtitleTrack>, String> {
     let use_cookies = super::should_use_cookies(url);
     if use_cookies {
         super::cookie_refresh::refresh_if_configured().await;
@@ -35,7 +35,7 @@ pub(super) async fn available_tracks(url: &str) -> Result<Vec<SubtitleTrack>, St
     Ok(parse_tracks(&info))
 }
 
-pub(super) async fn download(
+pub(crate) async fn download(
     url: &str,
     track: &SubtitleTrack,
     work_dir: &Path,
@@ -228,7 +228,7 @@ fn download_command(url: &str, track: &SubtitleTrack, directory: &Path) -> Comma
     command
 }
 
-fn valid_language(language: &str) -> bool {
+pub(crate) fn valid_language(language: &str) -> bool {
     !language.is_empty() && language != "live_chat"
         // yt-dlp splits --sub-langs on commas before compiling regexes.
         && !language.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, ',' | '/' | '\\'))

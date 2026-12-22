@@ -201,7 +201,7 @@ pub(super) async fn handle_callback(
     Ok(())
 }
 
-fn subtitle_filename(track: &SubtitleTrack) -> String {
+pub(crate) fn subtitle_filename(track: &SubtitleTrack) -> String {
     let language: String = track
         .language
         .chars()

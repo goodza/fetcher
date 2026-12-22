@@ -13,7 +13,7 @@ depends-on: [fetcher-cookie-bridge]
 
 Own Telegram interaction, job admission, temporary media, extraction, conversion, and delivery. The private Rust helper modules are part of this executable, not a public library. Runtime dependency edges and configuration live in `fetcher-architecture`; the optional external export protocol lives in `fetcher-cookie-bridge`.
 
-Do not equate the trusted-use audience in `fetcher-goals` with authorization: the bot has no user allowlist, per-user quota, or tenant isolation. It handles message text, not arbitrary attachment captions or a general-purpose URL download API.
+Do not equate the trusted-use audience in `fetcher-goals` with authorization: the Telegram bot has no user allowlist, per-user quota, or tenant isolation. It handles message text, not arbitrary attachment captions or arbitrary URLs. The private media API is a separate authenticated submodule with its own contract in `fetcher-media-api` and shares only the same supported-link restrictions and root media helpers.
 
 ## Requests and menu state
 
@@ -21,7 +21,7 @@ Link recognition selects one supported link by route priority, not every URL in 
 
 All YouTube kinds offer video/audio after subtitle discovery; discovery failure leaves media choices available. Instagram profiles offer Reels/photos/both. Menus expire after 30 minutes and the shared store holds at most 1,024, evicting the oldest on insertion. YouTube media/subtitle callbacks are chat-bound and reusable until expiry. Instagram profile callbacks consume their menu and are not chat-bound in the store; when a photos-only choice finds no photos, a replacement profile menu is offered.
 
-The positive configured semaphore limit caps active work. A contended request gets a queue-position snapshot, and semaphore acquisition is registered before awaiting that status edit to preserve FIFO admission. Discovery takes a permit; a download retains its permit through conversion and Telegram upload. Waiting-count guards release their count when dropped. **Confirmed limitation:** waiting requests have no explicit cap; menus and pending jobs do not survive restart.
+The positive configured semaphore limit caps active work shared with the media API. A contended Telegram request gets a queue-position snapshot, and semaphore acquisition is registered before awaiting that status edit to preserve FIFO admission. Discovery takes a permit; a download retains its permit through conversion and Telegram upload. Waiting-count guards release their count when dropped. **Confirmed limitation:** waiting requests have no explicit cap; menus and pending jobs do not survive restart.
 
 ## Media extraction and delivery
 

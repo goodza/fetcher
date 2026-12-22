@@ -18,6 +18,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+mod api;
 mod cookie_refresh;
 mod subtitle_ui;
 mod youtube_subtitles;
@@ -25,17 +26,18 @@ mod youtube_subtitles;
 const DOWNLOAD_MENU_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_DOWNLOAD_MENUS: usize = 1_024;
 const REEL_TRANSITION_SECONDS: f64 = 0.5;
-const NO_INSTAGRAM_PROFILE_PHOTO_POSTS: &str =
+pub(crate) const NO_INSTAGRAM_PROFILE_PHOTO_POSTS: &str =
     "No photo posts were found on this Instagram profile";
-const NO_INSTAGRAM_POST_PHOTOS: &str = "No photos were found in this Instagram post; it may be unavailable, private, video-only, or require fresh cookies";
-const EMPTY_INSTAGRAM_PROFILE: &str = "This Instagram profile has no downloadable Reels or photos";
+pub(crate) const NO_INSTAGRAM_POST_PHOTOS: &str = "No photos were found in this Instagram post; it may be unavailable, private, video-only, or require fresh cookies";
+pub(crate) const EMPTY_INSTAGRAM_PROFILE: &str =
+    "This Instagram profile has no downloadable Reels or photos";
 
-struct DownloadQueueState {
-    semaphore: Arc<Semaphore>,
+pub(crate) struct DownloadQueueState {
+    pub(crate) semaphore: Arc<Semaphore>,
     waiting: AtomicUsize,
 }
 
-type DownloadQueue = Arc<DownloadQueueState>;
+pub(crate) type DownloadQueue = Arc<DownloadQueueState>;
 
 fn new_download_queue(max_concurrent: usize) -> DownloadQueue {
     Arc::new(DownloadQueueState {
@@ -104,6 +106,9 @@ async fn main() {
     log::info!("Using Telegram Bot API at {api_url}");
     let bot = Bot::with_client(token, client).set_api_url(api_url);
     let queue = new_download_queue(max_concurrent_downloads);
+    api::start(Arc::clone(&queue))
+        .await
+        .expect("Failed to start media API");
     let downloads: DownloadStore = Arc::new(Mutex::new(HashMap::new()));
     let handler = dptree::entry()
         .branch(Update::filter_message().endpoint(handle_message))
@@ -119,7 +124,7 @@ async fn main() {
 }
 
 #[derive(Clone, Copy)]
-enum DownloadKind {
+pub(crate) enum DownloadKind {
     InstagramReel,
     InstagramPost,
     InstagramProfile,
@@ -154,7 +159,7 @@ impl DownloadKind {
         )
     }
 
-    fn log_kind(self) -> &'static str {
+    pub(crate) fn log_kind(self) -> &'static str {
         match self {
             Self::InstagramReel => "instagram",
             Self::InstagramPost => "instagram_post",
@@ -191,7 +196,7 @@ impl DownloadKind {
         }
     }
 
-    fn output_extension(self) -> &'static str {
+    pub(crate) fn output_extension(self) -> &'static str {
         match self {
             Self::YouTubeAudio => "mp3",
             Self::InstagramPost | Self::InstagramProfilePhotos => "jpg",
@@ -206,7 +211,7 @@ impl DownloadKind {
         }
     }
 
-    fn format_args(self) -> &'static [&'static str] {
+    pub(crate) fn format_args(self) -> &'static [&'static str] {
         match self {
             Self::XVideo => &[
                 "-f",
@@ -228,7 +233,7 @@ impl DownloadKind {
         }
     }
 
-    fn metadata_args(self) -> &'static [&'static str] {
+    pub(crate) fn metadata_args(self) -> &'static [&'static str] {
         if self.is_youtube() {
             &["--embed-metadata", "--parse-metadata", "channel:artist"]
         } else {
@@ -246,9 +251,9 @@ impl DownloadKind {
     }
 }
 
-struct DownloadLink<'a> {
-    kind: DownloadKind,
-    url: &'a str,
+pub(crate) struct DownloadLink<'a> {
+    pub(crate) kind: DownloadKind,
+    pub(crate) url: &'a str,
 }
 
 static IG_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -282,7 +287,7 @@ fn contains_http_link(text: &str) -> bool {
     HTTP_LINK_RE.is_match(text)
 }
 
-fn find_download_link(text: &str) -> Option<DownloadLink<'_>> {
+pub(crate) fn find_download_link(text: &str) -> Option<DownloadLink<'_>> {
     if let Some(m) = IG_RE.find(text) {
         Some(DownloadLink {
             kind: DownloadKind::InstagramReel,
@@ -720,7 +725,7 @@ async fn download_and_send_media(
     result
 }
 
-fn instagram_profile_username(url: &str) -> Option<&str> {
+pub(crate) fn instagram_profile_username(url: &str) -> Option<&str> {
     IG_PROFILE_RE
         .captures(url)
         .and_then(|captures| captures.get(1))
@@ -1091,7 +1096,7 @@ async fn fetch_instagram_photo_with_yt_dlp(url: &str, shortcode: &str) -> Option
     instagram_photo_from_yt_dlp(&info, shortcode)
 }
 
-async fn fetch_instagram_post_photo_urls(
+pub(crate) async fn fetch_instagram_post_photo_urls(
     client: &reqwest::Client,
     url: &str,
 ) -> Result<(String, Vec<String>), String> {
@@ -1297,9 +1302,9 @@ impl InstagramProfilePage {
 }
 
 #[derive(Default)]
-struct InstagramProfileMediaUrls {
-    reels: Vec<String>,
-    posts: Vec<String>,
+pub(crate) struct InstagramProfileMediaUrls {
+    pub(crate) reels: Vec<String>,
+    pub(crate) posts: Vec<String>,
 }
 
 async fn initialize_instagram_webdriver_session(
@@ -1438,7 +1443,7 @@ async fn scrape_instagram_profile_urls(
     }
 }
 
-async fn gather_instagram_profile_media_urls(
+pub(crate) async fn gather_instagram_profile_media_urls(
     username: &str,
     include_reels: bool,
     include_photos: bool,
@@ -1708,7 +1713,7 @@ fn reel_transition_filter(media: &[ReelMediaInfo]) -> Result<String, String> {
     Ok(filters.join(";"))
 }
 
-async fn concatenate_videos(inputs: &[PathBuf], output: &Path) -> Result<(), String> {
+pub(crate) async fn concatenate_videos(inputs: &[PathBuf], output: &Path) -> Result<(), String> {
     if inputs.len() == 1 {
         tokio::fs::copy(&inputs[0], output)
             .await
@@ -2182,7 +2187,7 @@ async fn notify_error(message: &str) {
     }
 }
 
-async fn append_download_log(kind: &str, user_id: &str, url: &str) {
+pub(crate) async fn append_download_log(kind: &str, user_id: &str, url: &str) {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -2222,7 +2227,7 @@ fn cookie_browser() -> &'static str {
     "chrome"
 }
 
-fn add_cookie_args(cmd: &mut tokio::process::Command) {
+pub(crate) fn add_cookie_args(cmd: &mut tokio::process::Command) {
     cmd.env_remove("NODE_APP_INSTANCE")
         .env_remove("NODE_CHANNEL_FD")
         .env_remove("NODE_CHANNEL_SERIALIZATION_MODE");
@@ -2234,7 +2239,7 @@ fn add_cookie_args(cmd: &mut tokio::process::Command) {
     }
 }
 
-fn should_use_cookies(url: &str) -> bool {
+pub(crate) fn should_use_cookies(url: &str) -> bool {
     !X_RE.is_match(url)
 }
 
@@ -2607,7 +2612,7 @@ async fn probe_stream_codec(path: &Path, stream: &str) -> Result<Option<String>,
     Ok((!codec.is_empty()).then_some(codec))
 }
 
-async fn prepare_video_for_telegram(path: &Path) -> Result<PathBuf, String> {
+pub(crate) async fn prepare_video_for_telegram(path: &Path) -> Result<PathBuf, String> {
     let video_codec = probe_stream_codec(path, "v:0")
         .await?
         .ok_or_else(|| "Downloaded file has no video stream".to_string())?;

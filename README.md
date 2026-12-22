@@ -19,6 +19,78 @@ extraction, including carousels; if the embed has no photos, the bot tries the
 canonical post page. Private posts or login/challenge pages
 may still require valid Instagram cookies.
 
+## Private media API
+
+Set a bearer token and optional loopback listen address in the deploy target's
+`.env`:
+
+```dotenv
+MEDIA_API_TOKEN_FILE=$HOME/fetcher/.media-api-token
+MEDIA_API_LISTEN_ADDR=127.0.0.1:8090
+```
+
+Create the token with `openssl rand -base64 32 > ~/fetcher/.media-api-token`
+and `chmod 600 ~/fetcher/.media-api-token` (or set `MEDIA_API_TOKEN` directly).
+Without a token the API stays disabled and the Telegram bot behaves as before.
+The API refuses non-loopback bind addresses.
+
+The process serves plain HTTP on loopback; terminate HTTPS in the existing
+nginx reverse proxy, for example on a dedicated port using the host's existing
+certificate:
+
+```nginx
+server {
+  listen 8443 ssl;  # pick an unused dedicated HTTPS port
+  server_name <api-host>;
+  ssl_certificate /etc/letsencrypt/live/<api-host>/fullchain.pem;
+  ssl_certificate_key /etc/letsencrypt/live/<api-host>/privkey.pem;
+
+  location /api/v1/ {
+    proxy_pass http://127.0.0.1:8090;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+  }
+
+  location / { return 404; }
+}
+```
+
+Requests are asynchronous jobs:
+
+1. `POST /api/v1/downloads` with `Authorization: Bearer <token>` and JSON
+   `{"url":"https://...","kind":"video"}`. Supported kinds are `video`,
+   `audio`, `subtitles` (requires `language`), `photos`, `profile_reels`,
+   `profile_photos`, and `profile_both`. Omit `kind` for unambiguous
+   Instagram/X/YouTube video links or Instagram post photos.
+2. Poll `GET /api/v1/downloads/{id}` until `status` is `ready` or `failed`.
+   Ready results list file names, sizes, content types, and `download_url`s.
+3. Download each file from `GET /api/v1/downloads/{id}/files/{index}` (the
+   bearer token is required) or cancel/delete with
+   `DELETE /api/v1/downloads/{id}`.
+
+Files expire one hour after completion. Jobs and files are in memory/temp
+storage and are not preserved across process restarts.
+
+```sh
+API=https://<api-host>
+TOKEN=$(tr -d '\r\n' < ~/fetcher/.media-api-token)
+
+created=$(curl -fsS -X POST "$API/api/v1/downloads" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"https://youtu.be/Sv5ZZB-M59Q","kind":"audio"}')
+id=$(printf '%s' "$created" | jq -r .id)
+
+curl -fsS -H "Authorization: Bearer $TOKEN" "$API/api/v1/downloads/$id"
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+  -o audio.mp3 "$API/api/v1/downloads/$id/files/0"
+```
+
 ## Firefox cookie bridge
 
 The PC runs a dependency-free Python webhook under PM2. It snapshots the live

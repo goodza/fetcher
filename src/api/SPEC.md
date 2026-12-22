@@ -1,0 +1,41 @@
+---
+id: fetcher-media-api
+type: submodule-design
+status: active
+title: Private HTTPS media download API
+parent: fetcher-bot
+depends-on: [fetcher-cookie-bridge]
+---
+
+# Private media API
+
+## Responsibility and boundary
+
+Offer a private, bearer-authenticated JSON API inside the `fetcher` executable for requesting supported media and downloading the resulting files directly. It shares the Telegram bot's URL rules, concurrency queue, cookie refresh/retry, and media helpers, but it does not use Telegram for delivery and does not add a database or separate service.
+
+The Rust process serves plain HTTP on a loopback listener only; an external reverse proxy on the deploy host terminates HTTPS. The shared nginx configuration is runtime state and is not rewritten by repository deployment automation. A missing API token disables the API and preserves existing bot behaviour.
+
+## HTTP contract
+
+All `/api/v1/*` routes require `Authorization: Bearer <token>`. Missing or wrong tokens return `401` with `WWW-Authenticate: Bearer` and a JSON error body. Tokens come from `MEDIA_API_TOKEN_FILE` (preferred) or `MEDIA_API_TOKEN`, must contain at least 32 ASCII graphic characters, and are compared in constant time. `MEDIA_API_LISTEN_ADDR` defaults to `127.0.0.1:8090`; non-loopback addresses are rejected. Tokens, authorization headers, response bodies, and raw yt-dlp stderr are never logged.
+
+Request and response bodies use JSON; request bodies are bounded to 4 KiB and browser CORS is not enabled.
+
+- `POST /api/v1/downloads` accepts `{"url":"...","kind":"...","language":"..."}`. `kind` is `video`, `audio`, `subtitles`, `photos`, `profile_reels`, `profile_photos`, or `profile_both`; `language` is required for subtitles and rejected for other kinds.
+- The URL must be one supported link (trailing query/fragment from share links is tolerated), not arbitrary text. Unambiguous links default to `video` or `photos`; Instagram profile links require an explicit profile kind.
+- Success is `202 Accepted` with `{"id","status":"queued","status_url"}` and a `Location` header. Errors are `400 invalid_json`, `413 payload_too_large`, `415 unsupported_media_type`, `422 unsupported_url|unsupported_kind|kind_required|language_required|invalid_language`, and `503 too_many_jobs`.
+- `GET /api/v1/downloads/{id}` returns `{"id","status","error","expires_at","files":[{"name","size","content_type","download_url"}]}` with statuses `queued`, `downloading`, `ready`, or `failed`; unknown, expired, and deleted ids return `404 unknown_job`.
+- `GET /api/v1/downloads/{id}/files/{index}` streams a ready file with `Content-Length`, matching `Content-Type`, `Content-Disposition: attachment`, and `Cache-Control: no-store`; otherwise `404 file_not_found`.
+- `DELETE /api/v1/downloads/{id}` cancels active work or removes a terminal job and its files, returning `204`, or `404 unknown_job`.
+
+## Jobs and media production
+
+The in-memory store holds at most 64 jobs. Acceptance creates a UUID temp directory under a mode-700 base directory; work waits for the bot's shared download permit, so `MAX_CONCURRENT_DOWNLOADS` bounds combined Telegram and API downloads. Ready and failed jobs expire after one hour and a background sweeper removes their directories; deletion and failure also remove them. Restarting the process loses job records and may leave temporary files; there is no persistent job history.
+
+Media production reuses the root helpers and platform rules owned by `fetcher-bot`: video/audio use the same yt-dlp formats, metadata, cookies, and single retry; videos are prepared as H.264/AAC fast-start MP4 without Telegram size splitting; audio is MP3; subtitles resolve the requested language against native manual/automatic tracks and become an SRT; Instagram posts/profiles reuse the existing photo/profile Reel extraction, concatenation, and failure rules. Successful outputs are named `video.mp4`, `audio.mp3`, `subtitles.<lang>.srt`, `photo-NN.jpg`/`photo-NNN.jpg`, and `reels.mp4`. Errors stored in job status are truncated and URL-redacted.
+
+## Configuration and verification
+
+`MEDIA_API_TOKEN_FILE`, `MEDIA_API_TOKEN`, and `MEDIA_API_LISTEN_ADDR` configure the API. If an API token is configured, listener bind and configuration failures stop startup; otherwise startup continues with the API disabled. Each started API download appends its kind and URL to `download_links.log` with user `api`, matching bot troubleshooting logging.
+
+Router unit tests cover bearer auth, request validation, body limits, job cap/expiry/delete, streamed file headers, and sanitized errors without starting Telegram or yt-dlp. Live platform extraction and real proxy/TLS checks remain outside the automated suite.

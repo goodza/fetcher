@@ -13,7 +13,7 @@ use teloxide::types::{
     InputFile, InputMedia, InputMediaPhoto, InputMessageContent, InputMessageContentText,
     MessageId,
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -2206,26 +2206,70 @@ fn alert_log_summary(result: reqwest::Result<reqwest::Response>) -> (log::Level,
     }
 }
 
-pub(crate) async fn append_download_log(kind: &str, user_id: &str, url: &str) {
+fn download_log_line(kind: &str, user_id: &str, url: &str) -> String {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or_default();
-    let line = format!("{ts}\t{kind}\tuser={user_id}\t{url}\n");
+    format!("{ts}\t{kind}\tuser={user_id}\t{url}\n")
+}
 
-    match tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("download_links.log")
-        .await
+pub(crate) async fn append_download_log(kind: &str, user_id: &str, url: &str) {
+    let line = download_log_line(kind, user_id, url);
+
+    let result = tokio::task::spawn_blocking(move || {
+        #[cfg(not(test))]
+        let path = Path::new("download_links.log");
+        // API and Telegram tests must never touch the working directory's history.
+        #[cfg(test)]
+        let dir = tempfile::tempdir()?;
+        #[cfg(test)]
+        let path = &dir.path().join("download_links.log");
+        write_download_log(path, &line)
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => log::warn!("Failed to append download_links.log: {e}"),
+        Err(_) => log::warn!("Download log task failed"),
+    }
+}
+
+fn write_download_log(path: &Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
     {
-        Ok(mut file) => {
-            if let Err(e) = file.write_all(line.as_bytes()).await {
-                log::warn!("Failed to write download_links.log: {e}");
+        use std::os::unix::fs::OpenOptionsExt;
+        // Never follow a replacement symlink or block delivery waiting for a FIFO reader.
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        // Validate and chmod the same descriptor we append to, even across log rotation.
+        let metadata = file.metadata()?;
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != uid {
+            return Err(std::io::Error::other("unsafe download log target"));
+        }
+        if metadata.mode() & 0o7777 != 0o600 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            if file.metadata()?.mode() & 0o7777 != 0o600 {
+                return Err(std::io::Error::other(
+                    "download log permissions are not private",
+                ));
             }
         }
-        Err(e) => log::warn!("Failed to open download_links.log: {e}"),
     }
+    file.write_all(line.as_bytes())
 }
 
 fn cookie_browser() -> &'static str {
@@ -3003,6 +3047,74 @@ mod media_status_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    mod download_log {
+        use super::*;
+        use std::fs;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        fn mode(path: &Path) -> u32 {
+            fs::metadata(path).unwrap().permissions().mode() & 0o7777
+        }
+
+        #[test]
+        fn creates_private_log_and_repairs_existing_history_before_append() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("download_links.log");
+            let telegram = download_log_line("callback_audio", "42", "https://example.invalid/a");
+            let api = download_log_line("video", "api", "https://example.invalid/b");
+            write_download_log(&path, &telegram).unwrap();
+            assert_eq!(mode(&path), 0o600);
+
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+            write_download_log(&path, &api).unwrap();
+            assert_eq!(mode(&path), 0o600);
+            let history = fs::read_to_string(path).unwrap();
+            assert_eq!(history, telegram + &api);
+            let fields: Vec<_> = history
+                .lines()
+                .map(|line| {
+                    let (timestamp, rest) = line.split_once('\t').unwrap();
+                    timestamp.parse::<u64>().unwrap();
+                    rest
+                })
+                .collect();
+            assert_eq!(
+                fields,
+                [
+                    "callback_audio\tuser=42\thttps://example.invalid/a",
+                    "video\tuser=api\thttps://example.invalid/b",
+                ]
+            );
+        }
+
+        #[test]
+        fn rejects_linked_targets_without_chmod_or_append() {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("unrelated");
+            let path = dir.path().join("download_links.log");
+            fs::write(&target, "dummy").unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o664)).unwrap();
+            symlink(&target, &path).unwrap();
+            assert!(write_download_log(&path, "entry").is_err());
+            fs::remove_file(&path).unwrap();
+            fs::hard_link(&target, &path).unwrap();
+            assert!(write_download_log(&path, "entry").is_err());
+            assert_eq!(mode(&target), 0o664);
+            assert_eq!(fs::read_to_string(target).unwrap(), "dummy");
+        }
+
+        #[test]
+        fn dangling_symlink_does_not_create_target() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("download_links.log");
+            let missing = dir.path().join("missing");
+            symlink(&missing, &path).unwrap();
+            assert!(write_download_log(&path, "entry").is_err());
+            assert!(!missing.exists());
+        }
+    }
 
     #[test]
     fn alert_logs_omit_webhook_url_on_success_and_http_failure() {

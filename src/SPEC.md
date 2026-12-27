@@ -55,7 +55,11 @@ After an actual unsuccessful cookie-using yt-dlp exit, retry the same operation 
 
 ## Diagnostics and known limitations
 
-Append timestamp, media kind, Telegram user ID, and submitted URL to local `download_links.log` for troubleshooting. Optional alerts include failure context and the source URL. Alert delivery logs must omit the webhook destination, payload, and raw client errors because they can contain credentials. Log only the delivery outcome, HTTP status, or a fixed error category.
+Append the Unix timestamp in seconds, media kind (including callback prefixes), `user=<Telegram ID>` or `user=api`, and submitted URL as tab-separated fields in local `download_links.log` for troubleshooting.
+
+On Unix, create the log with mode `0600` and require that mode before every append. Open without following symlinks. Accept only a regular file owned by the effective user with a single hard link. Check and repair existing permissions through the open file descriptor before writing, preserving prior entries. If opening, validation, or permission repair fails, skip the entry. Warn on logging failures without including the entry or interrupting Telegram or API delivery.
+
+Optional alerts include failure context and the source URL. Alert delivery logs must omit the webhook destination, payload, and raw client errors because they can contain credentials. Log only the delivery outcome, HTTP status, or a fixed error category.
 
 Ordinary yt-dlp output is still logged. There is no general URL redaction or log retention policy.
 

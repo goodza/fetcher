@@ -2181,22 +2181,28 @@ async fn notify_error(message: &str) {
         .build()
     {
         Ok(client) => client,
-        Err(e) => {
-            log::warn!("Failed to build alert webhook client: {e}");
+        Err(_) => {
+            log::warn!("Failed to build alert webhook client");
             return;
         }
     };
 
-    match client.post(&url).json(&body).send().await {
+    let result = client.post(&url).json(&body).send().await;
+    let (level, summary) = alert_log_summary(result);
+    log::log!(level, "{summary}");
+}
+
+fn alert_log_summary(result: reqwest::Result<reqwest::Response>) -> (log::Level, String) {
+    // Both responses and reqwest errors can carry the secret webhook URL.
+    match result {
         Ok(response) if response.status().is_success() => {
-            log::info!("Error notification delivered to {url}");
+            (log::Level::Info, "Error notification delivered".into())
         }
-        Ok(response) => {
-            log::warn!("Alert webhook returned HTTP {}: {url}", response.status());
-        }
-        Err(e) => {
-            log::warn!("Failed to send error notification to {url}: {e}");
-        }
+        Ok(response) => (
+            log::Level::Warn,
+            format!("Alert webhook returned HTTP {}", response.status().as_u16()),
+        ),
+        Err(_) => (log::Level::Warn, "Failed to send error notification".into()),
     }
 }
 
@@ -2997,6 +3003,40 @@ mod media_status_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alert_logs_omit_webhook_url_on_success_and_http_failure() {
+        use reqwest::ResponseBuilderExt;
+
+        for (status, level, summary) in [
+            (204, log::Level::Info, "Error notification delivered"),
+            (503, log::Level::Warn, "Alert webhook returned HTTP 503"),
+        ] {
+            let response = axum::http::Response::builder()
+                .status(status)
+                .url("https://example.invalid/secret-webhook".parse().unwrap())
+                .body("")
+                .unwrap();
+            assert_eq!(
+                alert_log_summary(Ok(response.into())),
+                (level, summary.into())
+            );
+        }
+    }
+
+    #[test]
+    fn alert_logs_omit_url_embedded_in_request_error() {
+        let error = reqwest::Client::new()
+            .post("invalid URL")
+            .build()
+            .unwrap_err()
+            .with_url("https://example.invalid/secret-webhook".parse().unwrap());
+        assert!(error.to_string().contains("secret-webhook"));
+        assert_eq!(
+            alert_log_summary(Err(error)),
+            (log::Level::Warn, "Failed to send error notification".into())
+        );
+    }
 
     #[test]
     fn finds_instagram_profile_link() {

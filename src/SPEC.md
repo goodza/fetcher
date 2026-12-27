@@ -55,7 +55,9 @@ After an actual unsuccessful cookie-using yt-dlp exit, retry the same operation 
 
 ## Diagnostics and known limitations
 
-Append timestamp, media kind, Telegram user ID, and submitted URL to local `download_links.log` for the confirmed troubleshooting purpose. Optional alerts include failure context and source URL. There is no implemented retention/rotation or general URL redaction policy; ordinary yt-dlp output is logged, and the alert endpoint itself may appear in logs. The refresh client's restricted logging does not imply that all bot diagnostics are sanitized.
+Append timestamp, media kind, Telegram user ID, and submitted URL to local `download_links.log` for troubleshooting. Optional alerts include failure context and the source URL. Alert delivery logs must omit the webhook destination, payload, and raw client errors because they can contain credentials. Log only the delivery outcome, HTTP status, or a fixed error category.
+
+Ordinary yt-dlp output is still logged. There is no general URL redaction or log retention policy.
 
 Startup performs a real YouTube cookie check before Telegram dispatch; a failed check is logged/optionally alerted but does not itself abort startup. **Confirmed limitation:** ordinary metadata/download commands, startup probing, and FFmpeg work have no overall deadlines, although some specific operations do. The active-job cap does not bound disk use, waiting work, or total runtime.
 

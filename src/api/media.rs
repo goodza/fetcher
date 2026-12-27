@@ -59,6 +59,25 @@ impl ValidationError {
     }
 }
 
+// Keep only the video ID, independent of the order of share and playlist parameters.
+fn canonical_watch_url(input: &str) -> Result<String, ValidationError> {
+    let mut url = reqwest::Url::parse(input).map_err(|_| ValidationError::UnsupportedUrl)?;
+    let mut ids = url.query_pairs().filter(|(key, _)| key == "v");
+    let (_, id) = ids.next().ok_or(ValidationError::UnsupportedUrl)?;
+    if ids.next().is_some()
+        || id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(ValidationError::UnsupportedUrl);
+    }
+    let query = format!("v={id}");
+    url.set_query(Some(&query));
+    url.set_fragment(None);
+    Ok(url.into())
+}
+
 pub(super) fn validate_request(
     url: &str,
     requested_kind: Option<MediaKind>,
@@ -69,13 +88,21 @@ pub(super) fn validate_request(
     let remainder = trimmed
         .strip_prefix(link.url)
         .ok_or(ValidationError::UnsupportedUrl)?;
-    let valid_remainder = remainder.is_empty()
-        || (matches!(remainder.as_bytes().first(), Some(b'?' | b'#'))
-            && !remainder.chars().any(char::is_whitespace));
-    if !valid_remainder {
+    if trimmed.chars().any(char::is_whitespace) {
         return Err(ValidationError::UnsupportedUrl);
     }
-    let url = link.url;
+    let url = if matches!(link.kind, crate::DownloadKind::YouTubeVideo)
+        && link
+            .url
+            .split_once('?')
+            .is_some_and(|(base, _)| base.ends_with("/watch"))
+    {
+        canonical_watch_url(trimmed)?
+    } else if remainder.is_empty() || remainder.starts_with(['?', '#']) {
+        link.url.to_owned()
+    } else {
+        return Err(ValidationError::UnsupportedUrl);
+    };
 
     use crate::DownloadKind;
     let kind = match (link.kind, requested_kind) {
@@ -129,7 +156,7 @@ pub(super) fn validate_request(
     };
 
     Ok(ValidatedRequest {
-        url: url.to_string(),
+        url,
         kind,
         language,
     })

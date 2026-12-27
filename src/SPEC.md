@@ -33,7 +33,7 @@ Video delivery inspects codecs and prepares fast-start MP4 with H.264 video and 
 
 Upload policy uses 49 MiB for `api.telegram.org` and 2,000,000,000 bytes for every other configured API host. The latter is an endpoint classification heuristic, not a loopback/security check. Bot HTTP request timeouts are respectively 120 seconds and 30 minutes, with a ten-second connect timeout. Audio within 49 MiB uses sendAudio; larger audio uses documents or splitting. Oversized video/audio is split by estimated duration with stream copy; actual chunk sizes are validated and an oversized chunk fails rather than recursively splitting.
 
-Source URLs remain in captions; YouTube audio also uses channel metadata when available. Working paths use UUIDs, and normal completion paths remove downloaded/prepared files and working directories. Cleanup is best-effort, not transactional delivery or crash recovery.
+Source URLs remain in captions; YouTube audio also uses channel metadata when available. Working paths use UUIDs, and normal completion paths remove downloaded/prepared files and working directories. Each split uses a temporary directory that is dropped on completion, encoding failure, or upload error. Cleanup remains best-effort across crashes.
 
 ## Independent YouTube subtitles
 
@@ -63,7 +63,7 @@ Startup performs a real YouTube cookie check before Telegram dispatch; a failed 
 
 **Unconfirmed limitation acceptance:** platform behavior/session validity still needs live verification; live extraction/bridge tests are ignored by default. Fixture tests do not establish that real links currently work.
 
-**Unconfirmed limitation acceptance:** delivery can partially succeed, duration-based splitting can reject an oversized result, and some failure/cancellation paths can leave temporary artifacts (for example, an early audio-chunk upload failure exits before chunk cleanup). These observations are not accepted reliability guarantees or newly scheduled work.
+**Unconfirmed limitation acceptance:** delivery can partially succeed, duration-based splitting can reject an oversized result, and some failure/cancellation paths can leave temporary artifacts. These observations are not accepted reliability guarantees or newly scheduled work.
 
 ## Verification boundary
 

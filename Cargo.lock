@@ -486,6 +486,7 @@ dependencies = [
  "serde_json",
  "subtle",
  "teloxide",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tower",

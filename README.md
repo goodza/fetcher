@@ -6,6 +6,10 @@ dependencies (`rustup update stable` to update). Run `cargo test --locked`, then
 and restarts the production bot on the private deploy target (SSH details live
 in the `HOST_*` repository secrets; they are never committed).
 
+The deployment workflow performs the one-time cloud logout only when
+`TELOXIDE_API_URL` selects the Compose service at `http://127.0.0.1:8081`
+or `http://localhost:8081`. The default cloud endpoint skips migration.
+
 ## Instagram photos
 
 Send an Instagram `/p/<shortcode>/` link (including shared links with `?obrf=...`)
@@ -86,8 +90,11 @@ Requests are asynchronous jobs:
    bearer token is required) or cancel/delete with
    `DELETE /api/v1/downloads/{id}`.
 
-Files expire one hour after completion. Jobs and files are in memory/temp
-storage and are not preserved across process restarts.
+Files expire one hour after completion. Job records are lost on restart.
+At API startup, fetcher reclaims abandoned instance directories under
+`$TMPDIR/fetcher-media-api` (normally `/tmp/fetcher-media-api`). It skips
+locked instances. Legacy UUID job directories have no ownership lock and
+must be reviewed separately after older processes have stopped.
 
 ```sh
 API=https://<api-host>

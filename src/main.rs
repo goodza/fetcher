@@ -2788,7 +2788,7 @@ async fn send_audio(
         return Ok(());
     }
 
-    let chunks = split_media(path, "mp3", upload_limit).await?;
+    let (_segments, chunks) = split_media(path, "mp3", upload_limit).await?;
     for (i, chunk) in chunks.iter().enumerate() {
         log::info!("Sending audio chunk {}/{}", i + 1, chunks.len());
         let label = if chunks.len() > 1 {
@@ -2803,9 +2803,6 @@ async fn send_audio(
         request
             .await
             .map_err(|e| format!("Telegram API error on document chunk {}: {e}", i + 1))?;
-    }
-    for chunk in &chunks {
-        let _ = tokio::fs::remove_file(chunk).await;
     }
 
     Ok(())
@@ -2866,8 +2863,7 @@ async fn send_prepared_video(
         return Ok(());
     }
 
-    let chunks = split_media(path, "mp4", upload_limit).await?;
-    let mut send_result = Ok(());
+    let (_segments, chunks) = split_media(path, "mp4", upload_limit).await?;
     for (i, chunk) in chunks.iter().enumerate() {
         log::info!("Sending video chunk {}/{}", i + 1, chunks.len());
         let label = if chunks.len() > 1 {
@@ -2875,25 +2871,20 @@ async fn send_prepared_video(
         } else {
             title.to_string()
         };
-        if let Err(error) =
-            send_video_with_document_fallback(bot, chat_id, chunk, format!("{label}.mp4"), url)
-                .await
-        {
-            send_result = Err(format!(
-                "Telegram API error on video chunk {}: {error}",
-                i + 1
-            ));
-            break;
-        }
+        send_video_with_document_fallback(bot, chat_id, chunk, format!("{label}.mp4"), url)
+            .await
+            .map_err(|error| format!("Telegram API error on video chunk {}: {error}", i + 1))?;
     }
-    for chunk in &chunks {
-        let _ = tokio::fs::remove_file(chunk).await;
-    }
-
-    send_result
+    Ok(())
 }
 
-async fn split_media(path: &Path, ext: &str, max_size: u64) -> Result<Vec<PathBuf>, String> {
+// Keep the directory guard alive through the last upload. Dropping it also
+// removes partial segments on encoder failure, send errors or cancellation.
+async fn split_media(
+    path: &Path,
+    ext: &str,
+    max_size: u64,
+) -> Result<(tempfile::TempDir, Vec<PathBuf>), String> {
     let file_size = tokio::fs::metadata(path)
         .await
         .map_err(|e| format!("Cannot read file: {e}"))?
@@ -2922,10 +2913,12 @@ async fn split_media(path: &Path, ext: &str, max_size: u64) -> Result<Vec<PathBu
         .map_err(|_| format!("Failed to parse duration: {duration_str}"))?;
 
     let chunk_duration = total_duration / num_chunks as f64;
-    let dir = path.parent().unwrap();
-    let stem = Uuid::new_v4();
-
-    let pattern = dir.join(format!("{stem}_%03d.{ext}"));
+    let segments = tempfile::Builder::new()
+        .prefix("fetcher-split-")
+        .tempdir_in(path.parent().unwrap())
+        .map_err(|e| format!("Cannot create segment directory: {e}"))?;
+    let dir = segments.path();
+    let pattern = dir.join(format!("part-%03d.{ext}"));
 
     log::info!(
         "Splitting {:.1}MB file into {} chunks of ~{:.0}s each",
@@ -2959,7 +2952,7 @@ async fn split_media(path: &Path, ext: &str, max_size: u64) -> Result<Vec<PathBu
     // Collect generated chunk files
     let mut chunks = Vec::new();
     for i in 0u32.. {
-        let chunk_path = dir.join(format!("{stem}_{:03}.{ext}", i));
+        let chunk_path = dir.join(format!("part-{i:03}.{ext}"));
         if chunk_path.exists() {
             chunks.push(chunk_path);
         } else {
@@ -2971,14 +2964,8 @@ async fn split_media(path: &Path, ext: &str, max_size: u64) -> Result<Vec<PathBu
         return Err("No chunks produced by ffmpeg".into());
     }
 
-    if let Err(e) = validate_chunk_sizes(&chunks, max_size).await {
-        for chunk in &chunks {
-            let _ = tokio::fs::remove_file(chunk).await;
-        }
-        return Err(e);
-    }
-
-    Ok(chunks)
+    validate_chunk_sizes(&chunks, max_size).await?;
+    Ok((segments, chunks))
 }
 
 fn chunk_count(file_size: u64, max_size: u64) -> u64 {

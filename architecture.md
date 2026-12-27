@@ -41,7 +41,7 @@ The executable loads `.env` and requires `TG_TOKEN` and a positive integer `MAX_
 
 The local Bot API compose service binds host port 8081 only on loopback, uses `API_ID`/`API_HASH`, and keeps its own Docker volume. Selecting that API for the bot still requires setting `TELOXIDE_API_URL`; running Compose alone does not change the bot's default.
 
-GitHub pushes to `main` and manual workflow dispatch run Python tests, Rust tests, a release build, checksum-verified upload, and PM2 restart on the deploy target (SSH details are repo secrets, not committed). Deployment starts the local Bot API, performs a one-time cloud logout guarded by a marker, and restores the previous binary if restart fails or the process immediately exits. This is a process-liveness check, not a live download acceptance test. README documents a dedicated nginx TLS proxy block for the loopback media API; deployment automation does not rewrite the shared proxy configuration.
+GitHub pushes to `main` and manual workflow dispatch run Python tests, Rust tests, a release build, checksum-verified upload, and PM2 restart on the deploy target (SSH details are repo secrets, not committed). Deployment starts the local Bot API, performs a marker-guarded cloud logout only when the Compose endpoint is explicitly selected, and restores the previous binary if restart fails or the process immediately exits. This is a process-liveness check, not a live download acceptance test. README documents a dedicated nginx TLS proxy block for the loopback media API; deployment automation does not rewrite the shared proxy configuration.
 
 ## Evidence and documentation drift
 

@@ -66,6 +66,7 @@ struct Job {
 }
 
 struct ApiState {
+    _instance_lock: std::fs::File,
     token: Vec<u8>,
     jobs: Mutex<HashMap<Uuid, Job>>,
     queue: crate::DownloadQueue,
@@ -128,11 +129,17 @@ pub(crate) async fn start(queue: crate::DownloadQueue) -> Result<(), String> {
         .await
         .map_err(|e| format!("Cannot bind media API on {}: {e}", config.listen_addr))?;
     let actual_addr = listener.local_addr().unwrap_or(config.listen_addr);
+    let (base_dir, lock) =
+        tokio::task::spawn_blocking(move || instance_directory(&config.base_dir))
+            .await
+            .map_err(|error| format!("Media API storage task failed: {error}"))?
+            .map_err(|error| format!("Cannot initialize media API storage: {error}"))?;
     let state = Arc::new(ApiState {
+        _instance_lock: lock,
         token: config.token,
         jobs: Mutex::new(HashMap::new()),
         queue,
-        base_dir: config.base_dir,
+        base_dir,
         http,
     });
     let app = router(Arc::clone(&state));
@@ -480,6 +487,54 @@ fn now_secs() -> u64 {
         .unwrap_or_default()
 }
 
+// Job records are in memory. Publish each instance only after locking it,
+// so a concurrent startup cannot remove a live instance's files.
+fn instance_directory(root: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    use std::fs::{self, File, TryLockError};
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("instance-"))
+        else {
+            continue;
+        };
+        if Uuid::parse_str(id).is_err() || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let lock = match File::options()
+            .read(true)
+            .write(true)
+            .open(path.join(".lock"))
+        {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                log::warn!("Cannot inspect API instance: {error}");
+                continue;
+            }
+        };
+        match lock.try_lock() {
+            Ok(()) => {
+                if let Err(error) = fs::remove_dir_all(&path) {
+                    log::warn!("Cannot remove stale API instance: {error}");
+                }
+            }
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(error)) => log::warn!("Cannot lock API instance: {error}"),
+        }
+    }
+    let staging = tempfile::tempdir_in(root)?;
+    let lock = File::create_new(staging.path().join(".lock"))?;
+    lock.try_lock()?;
+    let path = root.join(format!("instance-{}", Uuid::new_v4()));
+    fs::rename(staging.path(), &path)?;
+    let _ = staging.keep();
+    Ok((path, lock))
+}
+
 async fn create_private_dir(path: &Path) -> Result<(), String> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
@@ -585,6 +640,7 @@ mod tests {
             std::env::temp_dir().join(format!("fetcher-media-api-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&base_dir).unwrap();
         let state = Arc::new(ApiState {
+            _instance_lock: tempfile::tempfile().unwrap(),
             token: TOKEN.as_bytes().to_vec(),
             jobs: Mutex::new(HashMap::new()),
             queue: crate::new_download_queue(1),
@@ -724,6 +780,41 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert_eq!(response_json(response).await["error"], "unknown_job");
         let _ = std::fs::remove_dir_all(base_dir);
+    }
+
+    #[test]
+    fn startup_reclaims_only_abandoned_instances() {
+        let root = tempfile::tempdir().unwrap();
+        let unrelated = root.path().join("unrelated");
+        std::fs::create_dir(&unrelated).unwrap();
+        let (first, lock) = instance_directory(root.path()).unwrap();
+        let media = first.join("video.mp4");
+        std::fs::write(&media, b"fixture").unwrap();
+        let (second, _live) = instance_directory(root.path()).unwrap();
+        assert!(media.exists());
+        drop(lock);
+        let _restart = instance_directory(root.path()).unwrap();
+        assert!(!first.exists());
+        assert!(second.exists());
+        assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn watch_links_keep_only_the_video_id() {
+        for query in ["v=abc123&t=30s", "list=foo&v=abc123&si=share#t=10"] {
+            let url = format!("https://www.youtube.com/watch?{query}");
+            let request = media::validate_request(&url, None, None).unwrap();
+            assert_eq!(request.url, "https://www.youtube.com/watch?v=abc123");
+        }
+        for query in [
+            "v=abc123 extra",
+            "v=abc123&v=other",
+            "nov=abc123",
+            "v=abc123!",
+        ] {
+            let url = format!("https://www.youtube.com/watch?{query}");
+            assert!(media::validate_request(&url, None, None).is_err());
+        }
     }
 
     #[test]
@@ -1325,6 +1416,54 @@ mod tests {
             assert!(!base_dir.join(&id).exists());
             assert!(state.jobs.lock().unwrap().is_empty());
             let _ = std::fs::remove_dir_all(base_dir);
+        }
+
+        // Share the process tests' PATH lock and fake tools. No real media
+        // or Telegram connection is needed, even for an oversized input.
+        #[tokio::test]
+        async fn split_cleanup_after_partial_encoding_and_failed_second_upload() {
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            let bin = TempDir::new("split-tools");
+            let dir = TempDir::new("split-media");
+            let source = dir.0.join("audio.mp3");
+            std::fs::File::create(&source)
+                .unwrap()
+                .set_len(crate::MAX_LOCAL_UPLOAD_SIZE + 1)
+                .unwrap();
+            let _path = prepend_path(&bin.0);
+            write_script(&bin.0.join("ffprobe"), "#!/bin/sh\necho 60\n");
+            let encoder = r#"#!/bin/sh
+for pattern do :; done
+printf data > "$(printf "$pattern" 0)"
+"#;
+            write_script(&bin.0.join("ffmpeg"), &format!("{encoder}exit 1\n"));
+            let error = crate::split_media(&source, "mp3", crate::MAX_LOCAL_UPLOAD_SIZE)
+                .await
+                .unwrap_err();
+            assert_eq!(error, "ffmpeg split failed");
+            assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+
+            write_script(
+                &bin.0.join("ffmpeg"),
+                &format!("{encoder}printf data > \"$(printf \"$pattern\" 1)\"\n"),
+            );
+            // The mock closes after the first successful upload.
+            let (url, server) = crate::media_status_tests::mock_api(1);
+            let bot = crate::Bot::new("123:test").set_api_url(url);
+            let error = crate::send_audio(
+                &bot,
+                crate::ChatId(123),
+                &source,
+                "test",
+                None,
+                "https://youtu.be/abc123",
+            )
+            .await
+            .unwrap_err();
+            assert!(error.contains("document chunk 2"), "{error}");
+            assert_eq!(server.join().unwrap().len(), 1);
+            assert!(source.exists());
+            assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
         }
 
         #[tokio::test]

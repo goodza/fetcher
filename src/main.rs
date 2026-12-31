@@ -2677,7 +2677,7 @@ async fn send_video_with_document_fallback(
     caption: &str,
 ) -> Result<(), teloxide::RequestError> {
     let video = InputFile::file(path).file_name(file_name.clone());
-    let thumbnail = generate_video_thumbnail(path).await;
+    let previews = generate_video_previews(path).await;
     let mut request = bot
         .send_video(chat_id, video)
         .caption(caption)
@@ -2695,15 +2695,12 @@ async fn send_video_with_document_fallback(
             Err(error) => log::warn!("Could not set video upload metadata: {error}"),
         }
     }
-    if let Some(thumbnail) = thumbnail.as_ref() {
+    if let Some((thumbnail, cover)) = previews {
         request = request
-            .thumbnail(InputFile::file(thumbnail))
-            .cover(InputFile::file(thumbnail));
+            .thumbnail(InputFile::memory(thumbnail).file_name("thumbnail.jpg"))
+            .cover(InputFile::memory(cover).file_name("cover.jpg"));
     }
     let result = request.await;
-    if let Some(thumbnail) = thumbnail {
-        let _ = tokio::fs::remove_file(thumbnail).await;
-    }
 
     match result {
         Ok(_) => Ok(()),
@@ -2808,57 +2805,56 @@ pub(crate) async fn prepare_video_for_telegram(
     Ok(output)
 }
 
-async fn generate_video_thumbnail(path: &Path) -> Option<PathBuf> {
-    let thumbnail = path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(format!("telegram-preview-{}.jpg", Uuid::new_v4()));
+async fn generate_video_previews(path: &Path) -> Option<(Vec<u8>, Vec<u8>)> {
+    let dir = tempfile::tempdir().ok()?;
+    let thumbnail = dir.path().join("thumbnail.jpg");
+    let cover = dir.path().join("cover.jpg");
+    // Downscale before buffering frames for selection. Both JPEGs show the
+    // same frame, but only the thumbnail must fit Telegram's 320px limit.
     let mut command = tokio::process::Command::new("ffmpeg");
-    command
-        .args(["-y", "-i"])
-        .arg(path)
-        .args([
-            "-vf",
-            "thumbnail=30,scale=320:320:force_original_aspect_ratio=decrease",
-            "-frames:v",
-            "1",
-            "-update",
-            "1",
-            "-q:v",
-            "8",
-        ])
-        .arg(&thumbnail);
-    let result = process::run_output(&mut command, None).await;
-
-    match result {
-        Ok(output) if output.status.success() => {
-            let valid_size = tokio::fs::metadata(&thumbnail)
-                .await
-                .map(|metadata| metadata.len() < MAX_VIDEO_THUMBNAIL_SIZE)
-                .unwrap_or(false);
-            if valid_size {
-                Some(thumbnail)
-            } else {
-                log::warn!("Generated video thumbnail exceeds Telegram's 200 kB limit");
-                let _ = tokio::fs::remove_file(&thumbnail).await;
-                None
-            }
-        }
+    command.args(["-v", "error", "-i"]).arg(path).args([
+        "-filter_complex",
+        concat!(
+            "[0:v:0]scale='min(iw,1280)':'min(ih,1280)':force_original_aspect_ratio=decrease:flags=lanczos,",
+            "thumbnail=30,split[cover][small];",
+            "[small]scale='min(iw,320)':'min(ih,320)':force_original_aspect_ratio=decrease:flags=lanczos[thumb]",
+        ),
+    ]);
+    for (stream, output) in [("[cover]", &cover), ("[thumb]", &thumbnail)] {
+        command
+            .args([
+                "-map",
+                stream,
+                "-frames:v",
+                "1",
+                "-q:v",
+                "2",
+                "-update",
+                "1",
+            ])
+            .arg(output);
+    }
+    match process::run_output(&mut command, None).await {
+        Ok(output) if output.status.success() => {}
         Ok(output) => {
-            let details = String::from_utf8_lossy(&output.stderr)
-                .lines()
-                .last()
-                .unwrap_or("ffmpeg exited with an error")
-                .to_string();
-            log::warn!("Could not generate video thumbnail: {details}");
-            let _ = tokio::fs::remove_file(&thumbnail).await;
-            None
+            log::warn!(
+                "Could not generate video previews: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return None;
         }
         Err(error) => {
-            log::warn!("Could not run ffmpeg for video thumbnail: {error}");
-            None
+            log::warn!("Could not run ffmpeg for video previews: {error}");
+            return None;
         }
     }
+    let thumb = tokio::fs::read(thumbnail).await.ok()?;
+    let cover = tokio::fs::read(cover).await.ok()?;
+    if thumb.is_empty() || thumb.len() as u64 >= MAX_VIDEO_THUMBNAIL_SIZE || cover.is_empty() {
+        log::warn!("Invalid video preview size");
+        return None;
+    }
+    Some((thumb, cover))
 }
 
 async fn send_audio(

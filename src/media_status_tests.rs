@@ -120,6 +120,47 @@ pub(super) fn mock_api(
 }
 
 #[tokio::test]
+#[ignore = "requires ffmpeg and ffprobe"]
+async fn portrait_video_has_separate_high_resolution_cover() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("portrait.mp4");
+    assert!(std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1080x1920",
+            "-frames:v",
+            "1"
+        ])
+        .arg(&path)
+        .status()
+        .unwrap()
+        .success());
+    let (thumb, cover) = generate_video_previews(&path).await.unwrap();
+    assert!(thumb.len() < 200_000);
+    for (bytes, expected) in [(thumb, "180x320"), (cover, "720x1280")] {
+        let jpeg = dir.path().join("preview.jpg");
+        std::fs::write(&jpeg, bytes).unwrap();
+        let probe = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=p=0:s=x",
+            ])
+            .arg(jpeg)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), expected);
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires ffmpeg with libvpx-vp9 and ffprobe"]
 async fn vp9_reel_and_short_keep_video_and_send_explicit_metadata() {
     let dir = tempfile::tempdir().unwrap();
@@ -152,6 +193,7 @@ async fn vp9_reel_and_short_keep_video_and_send_explicit_metadata() {
             ("duration", "1"),
             ("supports_streaming", "true"),
             ("thumbnail", "attach://"),
+            ("cover", "attach://"),
         ] {
             assert!(
                 body.contains(&format!("name=\"{field}\"\r\n\r\n{value}")),

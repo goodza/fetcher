@@ -17,6 +17,9 @@ when a share link specifies `?img_index=2`. Fetcher uses the authenticated
 Instagram media API with the existing cookie jar and Firefox refresh service.
 It selects the largest available photo or highest-resolution video for each
 slide and sends them in order in Telegram albums of up to ten items.
+Each album stays within the configured Telegram upload limit by starting a
+new message between slides. Videos stay intact. If a single slide exceeds
+the limit, Fetcher reports its position before uploading the post.
 
 Video posts require a valid Instagram session. If the media API is unavailable,
 Fetcher can still retrieve photos through yt-dlp thumbnail metadata, embedded

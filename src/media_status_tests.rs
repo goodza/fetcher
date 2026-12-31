@@ -42,6 +42,16 @@ pub(super) fn mock_api(
     reqwest::Url,
     std::thread::JoinHandle<Vec<(String, Vec<u8>)>>,
 ) {
+    mock_api_with_size_rejection(count, false)
+}
+
+fn mock_api_with_size_rejection(
+    count: usize,
+    reject_first: bool,
+) -> (
+    reqwest::Url,
+    std::thread::JoinHandle<Vec<(String, Vec<u8>)>>,
+) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap())
@@ -105,7 +115,9 @@ pub(super) fn mock_api(
                 reader.read_exact(&mut body).unwrap();
             }
             requests.push((first.split_whitespace().nth(1).unwrap().to_string(), body));
-            let response = if first.contains("/SendMediaGroup") {
+            let response = if reject_first && requests.len() == 1 {
+                r#"{"ok":false,"error_code":413,"description":"Request Entity Too Large"}"#
+            } else if first.contains("/SendMediaGroup") {
                 r#"{"ok":true,"result":[]}"#
             } else if first.contains("/AnswerCallbackQuery") || first.contains("/DeleteMessage") {
                 r#"{"ok":true,"result":true}"#
@@ -308,7 +320,7 @@ async fn instagram_video_carousel_is_one_album_with_one_caption() {
         .collect();
     let (url, server) = mock_api(1);
     let bot = Bot::new("test").set_api_url(url);
-    send_instagram_batch(&bot, ChatId(123), &paths, 0, "test-caption")
+    send_instagram_carousel(&bot, ChatId(123), &paths, 0, "test-caption", 100)
         .await
         .unwrap();
     let requests = server.join().unwrap();
@@ -319,4 +331,79 @@ async fn instagram_video_carousel_is_one_album_with_one_caption() {
     for i in 1..=6 {
         assert!(body.contains(&format!("instagram-video-{i}.mp4")));
     }
+}
+
+#[tokio::test]
+async fn carousel_splits_between_whole_slides_and_keeps_numbering() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = (1..=11)
+        .map(|i| {
+            let ext = if i == 2 { "jpg" } else { "mp4" };
+            let path = dir.path().join(format!("{i}.{ext}"));
+            std::fs::write(&path, format!("clip-{i:02}")).unwrap();
+            path
+        })
+        .collect();
+    let (url, server) = mock_api(4);
+    let bot = Bot::new("test").set_api_url(url);
+    // Two seven-byte slides fit exactly. The third must be sent alone.
+    send_instagram_carousel(&bot, ChatId(123), &paths[..3], 0, "source-link", 14)
+        .await
+        .unwrap();
+    send_instagram_carousel(&bot, ChatId(123), &paths, 0, "source-link", 100)
+        .await
+        .unwrap();
+    let requests = server.join().unwrap();
+    for ((method, body), range) in requests.iter().zip([1..=2, 3..=3, 1..=10, 11..=11]) {
+        let body = String::from_utf8_lossy(body);
+        assert_eq!(body.matches("source-link").count(), 1);
+        assert_eq!(body.matches("clip-").count(), range.clone().count());
+        if range.start() == range.end() {
+            assert!(method.ends_with("/SendVideo"));
+        } else {
+            assert!(method.ends_with("/SendMediaGroup"));
+        }
+        for i in range {
+            let name = if i == 2 {
+                "instagram-photo-2.jpg".to_string()
+            } else {
+                format!("instagram-video-{i}.mp4")
+            };
+            assert!(body.contains(&name));
+            assert!(body.contains(&format!("clip-{i:02}")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn rejected_album_retries_as_whole_videos() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = [dir.path().join("first.mp4"), dir.path().join("second.mp4")];
+    std::fs::write(&paths[0], b"first clip").unwrap();
+    std::fs::write(&paths[1], b"second clip").unwrap();
+    let (url, server) = mock_api_with_size_rejection(3, true);
+    let bot = Bot::new("test").set_api_url(url);
+    send_instagram_carousel(&bot, ChatId(123), &paths, 0, "source-link", 100)
+        .await
+        .unwrap();
+    let requests = server.join().unwrap();
+    assert!(requests[0].0.ends_with("/SendMediaGroup"));
+    for (request, clip) in requests[1..].iter().zip(["first clip", "second clip"]) {
+        assert!(request.0.ends_with("/SendVideo"));
+        assert!(String::from_utf8_lossy(&request.1).contains(clip));
+    }
+}
+
+#[tokio::test]
+async fn oversized_slide_fails_before_upload_without_cutting_video() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = [dir.path().join("photo.jpg"), dir.path().join("video.mp4")];
+    std::fs::write(&paths[0], b"pic").unwrap();
+    std::fs::write(&paths[1], b"whole video").unwrap();
+    let bot = Bot::new("test").set_api_url("http://127.0.0.1:1".parse().unwrap());
+    let error = send_instagram_carousel(&bot, ChatId(123), &paths, 0, "caption", 10)
+        .await
+        .unwrap_err();
+    assert!(error.contains("item 2 exceeds"));
+    assert_eq!(std::fs::read(&paths[1]).unwrap(), b"whole video");
 }

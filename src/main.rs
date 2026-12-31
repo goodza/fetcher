@@ -1206,13 +1206,73 @@ pub(crate) async fn fetch_instagram_post_photo_urls(
     Err(NO_INSTAGRAM_POST_PHOTOS.into())
 }
 
+async fn send_instagram_carousel(
+    bot: &Bot,
+    chat_id: ChatId,
+    paths: &[PathBuf],
+    first_index: usize,
+    caption: &str,
+    limit: u64,
+) -> Result<(), String> {
+    // Check every slide before uploading so a single oversized file can't
+    // leave the recipient with only the beginning of the post.
+    let mut sizes = Vec::with_capacity(paths.len());
+    for (index, path) in paths.iter().enumerate() {
+        let size = tokio::fs::metadata(path)
+            .await
+            .map_err(|e| format!("Cannot read Instagram item {}: {e}", index + 1))?
+            .len();
+        if size > limit {
+            return Err(format!(
+                "Instagram item {} exceeds the Telegram upload limit ({limit} bytes) and cannot be sent intact.",
+                index + 1
+            ));
+        }
+        sizes.push(size);
+    }
+
+    let mut start = 0;
+    while start < paths.len() {
+        let mut end = start + 1;
+        let mut remaining = limit - sizes[start];
+        while end < paths.len() && end - start < 10 && sizes[end] <= remaining {
+            remaining -= sizes[end];
+            end += 1;
+        }
+        loop {
+            match send_instagram_batch(
+                bot,
+                chat_id,
+                &paths[start..end],
+                first_index + start,
+                caption,
+            )
+            .await
+            {
+                Ok(()) => break,
+                // Multipart overhead can still put a request over the server limit.
+                Err(error) if end - start > 1 && is_request_entity_too_large(&error) => {
+                    end = start + (end - start) / 2;
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "Telegram API error sending Instagram media: {error}"
+                    ))
+                }
+            }
+        }
+        start = end;
+    }
+    Ok(())
+}
+
 async fn send_instagram_batch(
     bot: &Bot,
     chat_id: ChatId,
     paths: &[PathBuf],
     first_index: usize,
     caption: &str,
-) -> Result<(), String> {
+) -> Result<(), teloxide::RequestError> {
     const MAX_ATTEMPTS: usize = 4;
 
     for attempt in 1..=MAX_ATTEMPTS {
@@ -1267,11 +1327,7 @@ async fn send_instagram_batch(
                 log::warn!("Telegram rate-limited an Instagram media batch; retrying in {wait:?}");
                 tokio::time::sleep(wait).await;
             }
-            Err(error) => {
-                return Err(format!(
-                    "Telegram API error sending Instagram media: {error}"
-                ));
-            }
+            Err(error) => return Err(error),
         }
     }
 
@@ -1312,10 +1368,7 @@ async fn download_instagram_post_and_send(
         bot.edit_message_text(chat_id, status_msg_id, "Sending post...")
             .await
             .ok();
-        for (batch_index, batch) in paths.chunks(10).enumerate() {
-            send_instagram_batch(bot, chat_id, batch, batch_index * 10, url).await?;
-        }
-        Ok(())
+        send_instagram_carousel(bot, chat_id, &paths, 0, url, telegram_upload_limit(bot)).await
     }
     .await;
 
@@ -1994,10 +2047,8 @@ async fn download_instagram_profile_and_send(
                 bot.edit_message_text(chat_id, status_msg_id, "Sending photos...")
                     .await
                     .ok();
-                for batch in paths.chunks(10) {
-                    send_instagram_batch(bot, chat_id, batch, sent_photos, post_url).await?;
-                    sent_photos += batch.len();
-                }
+                send_instagram_carousel(bot, chat_id, &paths, sent_photos, post_url, telegram_upload_limit(bot)).await?;
+                sent_photos += paths.len();
             }
 
             if sent_photos == 0 {

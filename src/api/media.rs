@@ -12,6 +12,7 @@ pub(super) enum MediaKind {
     Video,
     Audio,
     Subtitles,
+    Post,
     Photos,
     ProfileReels,
     ProfilePhotos,
@@ -24,6 +25,7 @@ impl MediaKind {
             Self::Video => "video",
             Self::Audio => "audio",
             Self::Subtitles => "subtitles",
+            Self::Post => "post",
             Self::Photos => "photos",
             Self::ProfileReels => "profile_reels",
             Self::ProfilePhotos => "profile_photos",
@@ -113,7 +115,8 @@ pub(super) fn validate_request(
             | DownloadKind::YouTubeVideo,
             None,
         ) => MediaKind::Video,
-        (DownloadKind::InstagramPost, None) => MediaKind::Photos,
+        (DownloadKind::InstagramPost, None | Some(MediaKind::Post)) => MediaKind::Post,
+        (DownloadKind::InstagramPost, Some(MediaKind::Video)) => MediaKind::Video,
         (DownloadKind::InstagramProfile, None) => return Err(ValidationError::KindRequired),
         (
             DownloadKind::InstagramReel
@@ -259,10 +262,15 @@ async fn execute_kind(
     work_dir: &Path,
 ) -> Result<Vec<ProducedFile>, String> {
     match request.kind {
+        MediaKind::Post | MediaKind::Photos => {
+            instagram_post_files(&state.http, request, work_dir).await
+        }
+        MediaKind::Video if crate::instagram_post_shortcode(&request.url).is_some() => {
+            instagram_post_files(&state.http, request, work_dir).await
+        }
         MediaKind::Video => video_file(request, work_dir).await,
         MediaKind::Audio => audio_file(request, work_dir).await,
         MediaKind::Subtitles => subtitle_file(request, work_dir).await,
-        MediaKind::Photos => instagram_post_files(state, &request.url, work_dir).await,
         MediaKind::ProfileReels | MediaKind::ProfilePhotos | MediaKind::ProfileBoth => {
             instagram_profile_files(state, request, work_dir).await
         }
@@ -366,51 +374,40 @@ fn select_subtitle_track(
 }
 
 async fn instagram_post_files(
-    state: &ApiState,
-    url: &str,
+    client: &reqwest::Client,
+    request: &ValidatedRequest,
     work_dir: &Path,
 ) -> Result<Vec<ProducedFile>, String> {
-    let (_shortcode, photo_urls) = crate::fetch_instagram_post_photo_urls(&state.http, url).await?;
-    let mut files = Vec::with_capacity(photo_urls.len());
-    for (index, photo_url) in photo_urls.iter().enumerate() {
-        let name = format!("photo-{:02}.jpg", index + 1);
+    let items = crate::instagram_post::fetch(client, &request.url).await?;
+    let mut files = Vec::new();
+    for item in items {
+        if (request.kind == MediaKind::Photos && item.video)
+            || (request.kind == MediaKind::Video && !item.video)
+        {
+            continue;
+        }
+        let name = item.filename(files.len() + 1);
         let path = work_dir.join(&name);
-        download_instagram_photo(&state.http, photo_url, &path).await?;
+        item.download(client, &path).await?;
         files.push(ProducedFile {
             path,
             name,
-            content_type: "image/jpeg",
+            content_type: if item.video {
+                "video/mp4"
+            } else {
+                "image/jpeg"
+            },
         });
     }
-    Ok(files)
-}
-
-async fn download_instagram_photo(
-    client: &reqwest::Client,
-    photo_url: &str,
-    path: &Path,
-) -> Result<(), String> {
-    let response = crate::cancel::run(
-        client
-            .get(photo_url)
-            .header(reqwest::header::REFERER, "https://www.instagram.com/")
-            .send(),
-    )
-    .await
-    .map_err(|_| "Download cancelled".to_string())?
-    .map_err(|error| format!("Cannot download Instagram photo: {error}"))?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(format!("Instagram photo returned HTTP {status}"));
+    if files.is_empty() {
+        return Err(if request.kind == MediaKind::Video {
+            "No videos were found in this Instagram post"
+        } else {
+            crate::NO_INSTAGRAM_POST_PHOTOS
+        }
+        .into());
     }
-    let bytes = crate::cancel::run(response.bytes())
-        .await
-        .map_err(|_| "Download cancelled".to_string())?
-        .map_err(|error| format!("Cannot read Instagram photo: {error}"))?;
-    tokio::fs::write(path, bytes)
-        .await
-        .map_err(|error| format!("Cannot save Instagram photo: {error}"))?;
-    Ok(())
+    Ok(files)
 }
 
 async fn instagram_profile_files(
@@ -480,7 +477,12 @@ async fn instagram_profile_files(
                         for photo_url in &photo_urls {
                             let name = format!("photo-{:03}.jpg", photo_count + 1);
                             let path = work_dir.join(&name);
-                            download_instagram_photo(&state.http, photo_url, &path).await?;
+                            crate::instagram_post::Item {
+                                url: photo_url.clone(),
+                                video: false,
+                            }
+                            .download(&state.http, &path)
+                            .await?;
                             files.push(ProducedFile {
                                 path,
                                 name,
@@ -611,6 +613,29 @@ fn sanitize_error(error: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires live Instagram cookies and the six-video post"]
+    async fn live_instagram_video_carousel() {
+        let request = validate_request(
+            "https://www.instagram.com/p/DhkyF5aiPpP/?img_index=2",
+            None,
+            None,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let files = instagram_post_files(&reqwest::Client::new(), &request, dir.path())
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 6);
+        for (index, file) in files.iter().enumerate() {
+            assert_eq!(file.name, format!("video-{:02}.mp4", index + 1));
+            assert_eq!(file.content_type, "video/mp4");
+            let bytes = std::fs::read(&file.path).unwrap();
+            assert_eq!(&bytes[4..8], b"ftyp");
+            println!("{} {} bytes", file.name, bytes.len());
+        }
+    }
 
     #[test]
     fn download_command_places_cookie_args_before_url_separator() {

@@ -105,9 +105,9 @@ pub(super) fn mock_api(
                 reader.read_exact(&mut body).unwrap();
             }
             requests.push((first.split_whitespace().nth(1).unwrap().to_string(), body));
-            let response = if first.contains("/AnswerCallbackQuery")
-                || first.contains("/DeleteMessage")
-            {
+            let response = if first.contains("/SendMediaGroup") {
+                r#"{"ok":true,"result":[]}"#
+            } else if first.contains("/AnswerCallbackQuery") || first.contains("/DeleteMessage") {
                 r#"{"ok":true,"result":true}"#
             } else {
                 r#"{"ok":true,"result":{"message_id":42,"date":1,"chat":{"id":123,"type":"private"},"text":"ok"}}"#
@@ -294,4 +294,29 @@ async fn conversion_error_does_not_announce_sending() {
         serde_json::from_slice::<serde_json::Value>(&requests[0].1).unwrap()["text"],
         "Preparing video…"
     );
+}
+
+#[tokio::test]
+async fn instagram_video_carousel_is_one_album_with_one_caption() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = (1..=6)
+        .map(|i| {
+            let path = dir.path().join(format!("video-{i}.mp4"));
+            std::fs::write(&path, format!("clip {i}")).unwrap();
+            path
+        })
+        .collect();
+    let (url, server) = mock_api(1);
+    let bot = Bot::new("test").set_api_url(url);
+    send_instagram_batch(&bot, ChatId(123), &paths, 0, "test-caption")
+        .await
+        .unwrap();
+    let requests = server.join().unwrap();
+    assert!(requests[0].0.ends_with("/SendMediaGroup"));
+    let body = String::from_utf8_lossy(&requests[0].1);
+    assert_eq!(body.matches(r#""type":"video""#).count(), 6);
+    assert_eq!(body.matches("test-caption").count(), 1);
+    for i in 1..=6 {
+        assert!(body.contains(&format!("instagram-video-{i}.mp4")));
+    }
 }

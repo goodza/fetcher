@@ -10,8 +10,8 @@ use regex::Regex;
 use teloxide::prelude::*;
 use teloxide::types::{
     InlineKeyboardButton, InlineKeyboardMarkup, InlineQueryResult, InlineQueryResultArticle,
-    InputFile, InputMedia, InputMediaPhoto, InputMessageContent, InputMessageContentText,
-    MessageId,
+    InputFile, InputMedia, InputMediaPhoto, InputMediaVideo, InputMessageContent,
+    InputMessageContentText, MessageId,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
@@ -21,6 +21,7 @@ use uuid::Uuid;
 mod api;
 mod cancel;
 mod cookie_refresh;
+mod instagram_post;
 mod process;
 mod subtitle_ui;
 mod youtube_subtitles;
@@ -192,7 +193,7 @@ impl DownloadKind {
     fn downloading_message(self) -> &'static str {
         match self {
             Self::InstagramReel => "Downloading reel...",
-            Self::InstagramPost => "Downloading post photos...",
+            Self::InstagramPost => "Downloading Instagram post...",
             Self::InstagramProfile => "Scrolling profile Reels...",
             Self::InstagramProfileReels => "Scrolling profile Reels...",
             Self::InstagramProfilePhotos => "Scrolling profile photos...",
@@ -286,7 +287,7 @@ impl DownloadKind {
     fn sending_message(self) -> &'static str {
         match self {
             Self::YouTubeAudio => "Sending audio...",
-            Self::InstagramPost => "Sending photos...",
+            Self::InstagramPost => "Sending post...",
             Self::InstagramProfilePhotos => "Sending photos...",
             _ => "Sending video...",
         }
@@ -1205,7 +1206,7 @@ pub(crate) async fn fetch_instagram_post_photo_urls(
     Err(NO_INSTAGRAM_POST_PHOTOS.into())
 }
 
-async fn send_instagram_photo_batch(
+async fn send_instagram_batch(
     bot: &Bot,
     chat_id: ChatId,
     paths: &[PathBuf],
@@ -1215,23 +1216,46 @@ async fn send_instagram_photo_batch(
     const MAX_ATTEMPTS: usize = 4;
 
     for attempt in 1..=MAX_ATTEMPTS {
+        let is_video = |path: &Path| path.extension().is_some_and(|ext| ext == "mp4");
+        let input = |path: &Path, index: usize| {
+            let name = if is_video(path) {
+                format!("instagram-video-{index}.mp4")
+            } else {
+                format!("instagram-photo-{index}.jpg")
+            };
+            InputFile::file(path).file_name(name)
+        };
         let result = if paths.len() == 1 {
-            let photo = InputFile::file(&paths[0])
-                .file_name(format!("instagram-photo-{}.jpg", first_index + 1));
-            bot.send_photo(chat_id, photo)
-                .caption(caption)
-                .await
-                .map(|_| ())
+            let file = input(&paths[0], first_index + 1);
+            if is_video(&paths[0]) {
+                bot.send_video(chat_id, file)
+                    .caption(caption)
+                    .await
+                    .map(|_| ())
+            } else {
+                bot.send_photo(chat_id, file)
+                    .caption(caption)
+                    .await
+                    .map(|_| ())
+            }
         } else {
             let media = paths.iter().enumerate().map(|(offset, path)| {
-                let mut photo = InputMediaPhoto::new(
-                    InputFile::file(path)
-                        .file_name(format!("instagram-photo-{}.jpg", first_index + offset + 1)),
-                );
-                if offset == 0 {
-                    photo = photo.caption(caption);
+                let file = input(path, first_index + offset + 1);
+                if is_video(path) {
+                    let video = InputMediaVideo::new(file);
+                    InputMedia::Video(if offset == 0 {
+                        video.caption(caption)
+                    } else {
+                        video
+                    })
+                } else {
+                    let photo = InputMediaPhoto::new(file);
+                    InputMedia::Photo(if offset == 0 {
+                        photo.caption(caption)
+                    } else {
+                        photo
+                    })
                 }
-                InputMedia::Photo(photo)
             });
             bot.send_media_group(chat_id, media).await.map(|_| ())
         };
@@ -1240,18 +1264,18 @@ async fn send_instagram_photo_batch(
             Ok(()) => return Ok(()),
             Err(teloxide::RequestError::RetryAfter(delay)) if attempt < MAX_ATTEMPTS => {
                 let wait = delay.duration() + Duration::from_secs(1);
-                log::warn!("Telegram rate-limited an Instagram photo batch; retrying in {wait:?}");
+                log::warn!("Telegram rate-limited an Instagram media batch; retrying in {wait:?}");
                 tokio::time::sleep(wait).await;
             }
             Err(error) => {
                 return Err(format!(
-                    "Telegram API error sending Instagram photos: {error}"
+                    "Telegram API error sending Instagram media: {error}"
                 ));
             }
         }
     }
 
-    unreachable!("the Instagram photo send loop always returns")
+    unreachable!("the Instagram media send loop always returns")
 }
 
 async fn download_instagram_post_and_send(
@@ -1271,46 +1295,25 @@ async fn download_instagram_post_and_send(
             .connect_timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| format!("Cannot create Instagram client: {e}"))?;
-        let (shortcode, photo_urls) = fetch_instagram_post_photo_urls(&client, url).await?;
-        let mut paths = Vec::with_capacity(photo_urls.len());
-
-        for (index, photo_url) in photo_urls.iter().enumerate() {
+        let items = instagram_post::fetch(&client, url).await?;
+        let mut paths = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
             bot.edit_message_text(
                 chat_id,
                 status_msg_id,
-                format!("Downloading photo {}/{}...", index + 1, photo_urls.len()),
+                format!("Downloading item {}/{}...", index + 1, items.len()),
             )
             .await
             .ok();
-            let response = client
-                .get(photo_url)
-                .header(reqwest::header::REFERER, "https://www.instagram.com/")
-                .send()
-                .await
-                .map_err(|e| format!("Cannot download Instagram photo {}: {e}", index + 1))?;
-            let status = response.status();
-            if !status.is_success() {
-                return Err(format!(
-                    "Instagram photo {} returned HTTP {status}",
-                    index + 1
-                ));
-            }
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|e| format!("Cannot read Instagram photo {}: {e}", index + 1))?;
-            let path = work_dir.join(format!("{shortcode}-{index:02}.jpg"));
-            tokio::fs::write(&path, bytes)
-                .await
-                .map_err(|e| format!("Cannot save Instagram photo {}: {e}", index + 1))?;
+            let path = work_dir.join(item.filename(index + 1));
+            item.download(&client, &path).await?;
             paths.push(path);
         }
-
-        bot.edit_message_text(chat_id, status_msg_id, "Sending photos...")
+        bot.edit_message_text(chat_id, status_msg_id, "Sending post...")
             .await
             .ok();
         for (batch_index, batch) in paths.chunks(10).enumerate() {
-            send_instagram_photo_batch(bot, chat_id, batch, batch_index * 10, url).await?;
+            send_instagram_batch(bot, chat_id, batch, batch_index * 10, url).await?;
         }
         Ok(())
     }
@@ -1992,7 +1995,7 @@ async fn download_instagram_profile_and_send(
                     .await
                     .ok();
                 for batch in paths.chunks(10) {
-                    send_instagram_photo_batch(bot, chat_id, batch, sent_photos, post_url).await?;
+                    send_instagram_batch(bot, chat_id, batch, sent_photos, post_url).await?;
                     sent_photos += batch.len();
                 }
             }

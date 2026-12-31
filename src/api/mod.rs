@@ -848,7 +848,19 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(photo.kind, MediaKind::Photos);
+        assert_eq!(photo.kind, MediaKind::Post);
+        for kind in [MediaKind::Post, MediaKind::Photos, MediaKind::Video] {
+            assert_eq!(
+                validate_request(
+                    "https://www.instagram.com/p/DhkyF5aiPpP/?img_index=2",
+                    Some(kind),
+                    None
+                )
+                .unwrap()
+                .kind,
+                kind
+            );
+        }
 
         let profile = validate_request(
             "https://www.instagram.com/kolka_elf",

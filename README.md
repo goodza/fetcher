@@ -10,18 +10,17 @@ The deployment workflow performs the one-time cloud logout only when
 `TELOXIDE_API_URL` selects the Compose service at `http://127.0.0.1:8081`
 or `http://localhost:8081`. The default cloud endpoint skips migration.
 
-## Instagram photos
+## Instagram posts
 
-Send an Instagram `/p/<shortcode>/` link (including shared links with `?obrf=...`)
-for a single picture or photo carousel. The bot selects the largest available
-images, skips videos, and sends photos directly to Telegram. For single photos,
-the bot first uses yt-dlp with `--ignore-no-formats-error` to retrieve the original
-image from its thumbnail metadata (ordinary yt-dlp downloads report "There is no
-video in this post"). Video and playlist covers are excluded from this path.
-Legacy embed payloads and modern JSON page data remain fallbacks for photo
-extraction, including carousels; if the embed has no photos, the bot tries the
-canonical post page. Private posts or login/challenge pages
-may still require valid Instagram cookies.
+Send an Instagram `/p/<shortcode>/` link to download the whole post, including
+when a share link specifies `?img_index=2`. Fetcher uses the authenticated
+Instagram media API with the existing cookie jar and Firefox refresh service.
+It selects the largest available photo or highest-resolution video for each
+slide and sends them in order in Telegram albums of up to ten items.
+
+Video posts require a valid Instagram session. If the media API is unavailable,
+Fetcher can still retrieve photos through yt-dlp thumbnail metadata, embedded
+post data or the canonical page. This fallback excludes video covers.
 
 ## Private media API
 
@@ -81,9 +80,10 @@ Requests are asynchronous jobs:
 
 1. `POST /api/v1/downloads` with `Authorization: Bearer <token>` and JSON
    `{"url":"https://...","kind":"video"}`. Supported kinds are `video`,
-   `audio`, `subtitles` (requires `language`), `photos`, `profile_reels`,
+   `audio`, `subtitles` (requires `language`), `post`, `photos`, `profile_reels`,
    `profile_photos`, and `profile_both`. Omit `kind` for unambiguous
-   Instagram/X/YouTube video links or Instagram post photos.
+   Instagram/X/YouTube video links. For Instagram posts, omit `kind` or use
+   `post` for all slides, `video` for videos only or `photos` for images only.
 2. Poll `GET /api/v1/downloads/{id}` until `status` is `ready` or `failed`.
    Ready results list file names, sizes, content types, and `download_url`s.
 3. Download each file from `GET /api/v1/downloads/{id}/files/{index}` (the

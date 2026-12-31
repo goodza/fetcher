@@ -1239,11 +1239,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::path::{Path, PathBuf};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
-        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+        use std::sync::Arc as StdArc;
         use std::thread;
         use tower::ServiceExt;
 
-        static ENV_LOCK: StdMutex<()> = StdMutex::new(());
+        use crate::media_status_tests::MEDIA_TOOL_LOCK;
 
         struct EnvVarGuard {
             key: &'static str,
@@ -1397,7 +1397,7 @@ mod tests {
 
         #[tokio::test]
         async fn delete_cancels_active_yt_dlp_group_and_releases_permit() {
-            let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            let _lock = MEDIA_TOOL_LOCK.lock().await;
             let dir = TempDir::new("ytdlp");
             let bin = dir.0.join("bin");
             std::fs::create_dir(&bin).unwrap();
@@ -1434,7 +1434,7 @@ mod tests {
         // or Telegram connection is needed, even for an oversized input.
         #[tokio::test]
         async fn split_cleanup_after_partial_encoding_and_failed_second_upload() {
-            let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            let _lock = MEDIA_TOOL_LOCK.lock().await;
             let bin = TempDir::new("split-tools");
             let dir = TempDir::new("split-media");
             let source = dir.0.join("audio.mp3");
@@ -1480,7 +1480,7 @@ printf data > "$(printf "$pattern" 0)"
 
         #[tokio::test]
         async fn delete_cancels_ffprobe_and_ffmpeg_groups() {
-            let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            let _lock = MEDIA_TOOL_LOCK.lock().await;
             for stage in ["ffprobe", "ffmpeg"] {
                 let dir = TempDir::new(stage);
                 let bin = dir.0.join("bin");
@@ -1662,7 +1662,7 @@ printf data > "$(printf "$pattern" 0)"
 
         #[tokio::test]
         async fn delete_cancels_profile_job_during_driver_startup() {
-            let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            let _lock = MEDIA_TOOL_LOCK.lock().await;
             let dir = TempDir::new("driver-startup");
             let port_file = dir.0.join("port");
             let pid_file = dir.0.join("driver.pid");
@@ -1701,7 +1701,7 @@ printf data > "$(printf "$pattern" 0)"
 
         #[tokio::test]
         async fn delete_cancels_active_profile_scrape_and_deletes_detached_session() {
-            let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            let _lock = MEDIA_TOOL_LOCK.lock().await;
             let dir = TempDir::new("driver-scrape");
             let port_file = dir.0.join("port");
             let pid_file = dir.0.join("driver.pid");

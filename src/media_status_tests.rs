@@ -2,8 +2,16 @@
 use super::*;
 use std::io::{BufRead, Read, Write};
 
+// Cancellation tests install blocking stand-ins for ffprobe and ffmpeg on PATH.
+pub(crate) static MEDIA_TOOL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn fixture(dir: &Path, video: &str, audio: &str) -> PathBuf {
     let input = dir.join("input.mkv");
+    write_fixture(&input, video, audio);
+    input
+}
+
+fn write_fixture(input: &Path, video: &str, audio: &str) {
     let output = std::process::Command::new("ffmpeg")
         .args([
             "-v",
@@ -24,7 +32,7 @@ fn fixture(dir: &Path, video: &str, audio: &str) -> PathBuf {
             "-c:a",
             audio,
         ])
-        .arg(&input)
+        .arg(input)
         .output()
         .expect("ffmpeg must be installed");
     assert!(
@@ -32,26 +40,19 @@ fn fixture(dir: &Path, video: &str, audio: &str) -> PathBuf {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    input
 }
+
+type MockApi = (
+    reqwest::Url,
+    std::thread::JoinHandle<Vec<(String, Vec<u8>)>>,
+);
 
 // Capture editMessageText and sendVideo requests without real bot credentials.
-pub(super) fn mock_api(
-    count: usize,
-) -> (
-    reqwest::Url,
-    std::thread::JoinHandle<Vec<(String, Vec<u8>)>>,
-) {
-    mock_api_with_size_rejection(count, false)
+pub(super) fn mock_api(count: usize) -> MockApi {
+    mock_api_with_size_rejection(count, None)
 }
 
-fn mock_api_with_size_rejection(
-    count: usize,
-    reject_first: bool,
-) -> (
-    reqwest::Url,
-    std::thread::JoinHandle<Vec<(String, Vec<u8>)>>,
-) {
+fn mock_api_with_size_rejection(count: usize, reject_request: Option<usize>) -> MockApi {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap())
@@ -115,7 +116,7 @@ fn mock_api_with_size_rejection(
                 reader.read_exact(&mut body).unwrap();
             }
             requests.push((first.split_whitespace().nth(1).unwrap().to_string(), body));
-            let response = if reject_first && requests.len() == 1 {
+            let response = if reject_request == Some(requests.len()) {
                 r#"{"ok":false,"error_code":413,"description":"Request Entity Too Large"}"#
             } else if first.contains("/SendMediaGroup") {
                 r#"{"ok":true,"result":[]}"#
@@ -134,6 +135,7 @@ fn mock_api_with_size_rejection(
 #[tokio::test]
 #[ignore = "requires ffmpeg and ffprobe"]
 async fn portrait_video_has_separate_high_resolution_cover() {
+    let _lock = MEDIA_TOOL_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("portrait.mp4");
     assert!(std::process::Command::new("ffmpeg")
@@ -175,6 +177,7 @@ async fn portrait_video_has_separate_high_resolution_cover() {
 #[tokio::test]
 #[ignore = "requires ffmpeg with libvpx-vp9 and ffprobe"]
 async fn vp9_reel_and_short_keep_video_and_send_explicit_metadata() {
+    let _lock = MEDIA_TOOL_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let input = fixture(dir.path(), "libvpx-vp9", "aac");
     let other = prepare_video_for_telegram(&input, DownloadKind::YouTubeVideo)
@@ -218,6 +221,7 @@ async fn vp9_reel_and_short_keep_video_and_send_explicit_metadata() {
 #[tokio::test]
 #[ignore = "requires ffmpeg and ffprobe"]
 async fn real_video_conversion_and_status_sequence() {
+    let _lock = MEDIA_TOOL_LOCK.lock().await;
     for (video, audio) in [("libx264", "aac"), ("mpeg4", "libmp3lame")] {
         let dir = std::env::temp_dir().join(format!("fetcher-status-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -286,6 +290,7 @@ async fn real_video_conversion_and_status_sequence() {
 #[tokio::test]
 #[ignore = "requires ffprobe"]
 async fn conversion_error_does_not_announce_sending() {
+    let _lock = MEDIA_TOOL_LOCK.lock().await;
     let (url, server) = mock_api(1);
     let bot = Bot::new("123:test").set_api_url(url);
     let missing = std::env::temp_dir().join(format!("missing-{}.mp4", Uuid::new_v4()));
@@ -310,6 +315,7 @@ async fn conversion_error_does_not_announce_sending() {
 
 #[tokio::test]
 async fn instagram_video_carousel_is_one_album_with_one_caption() {
+    let _lock = MEDIA_TOOL_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let paths: Vec<_> = (1..=6)
         .map(|i| {
@@ -320,13 +326,14 @@ async fn instagram_video_carousel_is_one_album_with_one_caption() {
         .collect();
     let (url, server) = mock_api(1);
     let bot = Bot::new("test").set_api_url(url);
-    send_instagram_carousel(&bot, ChatId(123), &paths, 0, "test-caption", 100)
+    send_instagram_carousel(&bot, ChatId(123), &paths, &mut 0, "test-caption", 100)
         .await
         .unwrap();
     let requests = server.join().unwrap();
     assert!(requests[0].0.ends_with("/SendMediaGroup"));
     let body = String::from_utf8_lossy(&requests[0].1);
     assert_eq!(body.matches(r#""type":"video""#).count(), 6);
+    assert_eq!(body.matches(r#""supports_streaming":true"#).count(), 6);
     assert_eq!(body.matches("test-caption").count(), 1);
     for i in 1..=6 {
         assert!(body.contains(&format!("instagram-video-{i}.mp4")));
@@ -335,6 +342,7 @@ async fn instagram_video_carousel_is_one_album_with_one_caption() {
 
 #[tokio::test]
 async fn carousel_splits_between_whole_slides_and_keeps_numbering() {
+    let _lock = MEDIA_TOOL_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let paths: Vec<_> = (1..=11)
         .map(|i| {
@@ -347,10 +355,10 @@ async fn carousel_splits_between_whole_slides_and_keeps_numbering() {
     let (url, server) = mock_api(4);
     let bot = Bot::new("test").set_api_url(url);
     // Two seven-byte slides fit exactly. The third must be sent alone.
-    send_instagram_carousel(&bot, ChatId(123), &paths[..3], 0, "source-link", 14)
+    send_instagram_carousel(&bot, ChatId(123), &paths[..3], &mut 0, "source-link", 14)
         .await
         .unwrap();
-    send_instagram_carousel(&bot, ChatId(123), &paths, 0, "source-link", 100)
+    send_instagram_carousel(&bot, ChatId(123), &paths, &mut 0, "source-link", 100)
         .await
         .unwrap();
     let requests = server.join().unwrap();
@@ -377,13 +385,14 @@ async fn carousel_splits_between_whole_slides_and_keeps_numbering() {
 
 #[tokio::test]
 async fn rejected_album_retries_as_whole_videos() {
+    let _lock = MEDIA_TOOL_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let paths = [dir.path().join("first.mp4"), dir.path().join("second.mp4")];
     std::fs::write(&paths[0], b"first clip").unwrap();
     std::fs::write(&paths[1], b"second clip").unwrap();
-    let (url, server) = mock_api_with_size_rejection(3, true);
+    let (url, server) = mock_api_with_size_rejection(3, Some(1));
     let bot = Bot::new("test").set_api_url(url);
-    send_instagram_carousel(&bot, ChatId(123), &paths, 0, "source-link", 100)
+    send_instagram_carousel(&bot, ChatId(123), &paths, &mut 0, "source-link", 100)
         .await
         .unwrap();
     let requests = server.join().unwrap();
@@ -401,9 +410,72 @@ async fn oversized_slide_fails_before_upload_without_cutting_video() {
     std::fs::write(&paths[0], b"pic").unwrap();
     std::fs::write(&paths[1], b"whole video").unwrap();
     let bot = Bot::new("test").set_api_url("http://127.0.0.1:1".parse().unwrap());
-    let error = send_instagram_carousel(&bot, ChatId(123), &paths, 0, "caption", 10)
+    let error = send_instagram_carousel(&bot, ChatId(123), &paths, &mut 0, "caption", 10)
         .await
         .unwrap_err();
     assert!(error.contains("item 2 exceeds"));
     assert_eq!(std::fs::read(&paths[1]).unwrap(), b"whole video");
+}
+
+#[tokio::test]
+async fn failed_profile_batch_counts_only_confirmed_photos_and_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = (1..=3)
+        .map(|i| {
+            let path = dir.path().join(format!("{i}.jpg"));
+            std::fs::write(&path, b"photo").unwrap();
+            path
+        })
+        .collect();
+    let (url, server) = mock_api_with_size_rejection(2, Some(2));
+    let bot = Bot::new("test").set_api_url(url);
+    let mut sent = 7;
+    let error = send_instagram_carousel(&bot, ChatId(123), &paths, &mut sent, "caption", 5)
+        .await
+        .unwrap_err();
+    assert_eq!(sent, 8);
+    assert!(error.contains("item 2: slide too large"));
+    let requests = server.join().unwrap();
+    assert!(String::from_utf8_lossy(&requests[1].1).contains("instagram-photo-9.jpg"));
+}
+
+#[tokio::test]
+#[ignore = "requires ffmpeg and ffprobe"]
+async fn carousel_probes_single_and_grouped_video_metadata() {
+    let _lock = MEDIA_TOOL_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("clip.mp4");
+    write_fixture(&video, "mpeg4", "aac");
+    let photo = dir.path().join("photo.jpg");
+    std::fs::write(&photo, b"photo").unwrap();
+    let paths = [video, photo];
+    let (url, server) = mock_api(2);
+    let bot = Bot::new("test").set_api_url(url);
+    for count in 1..=2 {
+        send_instagram_carousel(
+            &bot,
+            ChatId(123),
+            &paths[..count],
+            &mut 0,
+            "caption",
+            MAX_CLOUD_UPLOAD_SIZE,
+        )
+        .await
+        .unwrap();
+    }
+    let requests = server.join().unwrap();
+    let single = String::from_utf8_lossy(&requests[0].1);
+    let group = String::from_utf8_lossy(&requests[1].1);
+    for (field, value) in [
+        ("width", "160"),
+        ("height", "120"),
+        ("duration", "1"),
+        ("supports_streaming", "true"),
+    ] {
+        assert!(
+            single.contains(&format!("name=\"{field}\"\r\n\r\n{value}")),
+            "{field}"
+        );
+        assert!(group.contains(&format!("\"{field}\":{value}")), "{field}");
+    }
 }

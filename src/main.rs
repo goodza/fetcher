@@ -1208,11 +1208,27 @@ pub(crate) async fn fetch_instagram_post_photo_urls(
     Err(NO_INSTAGRAM_POST_PHOTOS.into())
 }
 
+fn instagram_send_error(error: &teloxide::RequestError) -> &'static str {
+    use teloxide::{ApiError, RequestError};
+    // Raw errors may include a bot token, response body or chat ID.
+    match error {
+        RequestError::RetryAfter(_) => "rate limit retries exhausted",
+        RequestError::Api(ApiError::BotBlocked) => "bot blocked",
+        RequestError::Api(ApiError::ChatNotFound) => "chat unavailable",
+        RequestError::Api(ApiError::RequestEntityTooLarge) => "slide too large to send intact",
+        RequestError::Api(_) => "media rejected",
+        RequestError::Network(_) => "network error",
+        RequestError::Io(_) => "upload I/O error",
+        RequestError::InvalidJson { .. } => "invalid response",
+        RequestError::MigrateToChatId(_) => "chat migrated",
+    }
+}
+
 async fn send_instagram_carousel(
     bot: &Bot,
     chat_id: ChatId,
     paths: &[PathBuf],
-    first_index: usize,
+    sent: &mut usize,
     caption: &str,
     limit: u64,
 ) -> Result<(), String> {
@@ -1233,6 +1249,23 @@ async fn send_instagram_carousel(
         sizes.push(size);
     }
 
+    // Cache probes across flood waits and album size retries.
+    let mut slides = Vec::with_capacity(paths.len());
+    for path in paths {
+        let video = if path.extension().is_some_and(|ext| ext == "mp4") {
+            match probe_reel_media(path).await {
+                Ok(info) => Some(info),
+                Err(_) => {
+                    log::warn!("Could not probe Instagram item {}", slides.len() + 1);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        slides.push((path.as_path(), video));
+    }
+
     let mut start = 0;
     while start < paths.len() {
         let mut end = start + 1;
@@ -1242,27 +1275,27 @@ async fn send_instagram_carousel(
             end += 1;
         }
         loop {
-            match send_instagram_batch(
-                bot,
-                chat_id,
-                &paths[start..end],
-                first_index + start,
-                caption,
-            )
-            .await
-            {
+            match send_instagram_batch(bot, chat_id, &slides[start..end], *sent, caption).await {
                 Ok(()) => break,
                 // Multipart overhead can still put a request over the server limit.
                 Err(error) if end - start > 1 && is_request_entity_too_large(&error) => {
                     end = start + (end - start) / 2;
                 }
                 Err(error) => {
+                    let first = start + 1;
+                    let range = if first == end {
+                        format!("item {first}")
+                    } else {
+                        format!("items {first}–{end}")
+                    };
                     return Err(format!(
-                        "Telegram API error sending Instagram media: {error}"
-                    ))
+                        "Telegram failed to send Instagram {range}: {}",
+                        instagram_send_error(&error)
+                    ));
                 }
             }
         }
+        *sent += end - start;
         start = end;
     }
     Ok(())
@@ -1271,7 +1304,7 @@ async fn send_instagram_carousel(
 async fn send_instagram_batch(
     bot: &Bot,
     chat_id: ChatId,
-    paths: &[PathBuf],
+    slides: &[(&Path, Option<ReelMediaInfo>)],
     first_index: usize,
     caption: &str,
 ) -> Result<(), teloxide::RequestError> {
@@ -1287,13 +1320,20 @@ async fn send_instagram_batch(
             };
             InputFile::file(path).file_name(name)
         };
-        let result = if paths.len() == 1 {
-            let file = input(&paths[0], first_index + 1);
-            if is_video(&paths[0]) {
-                bot.send_video(chat_id, file)
+        let result = if let [(path, info)] = slides {
+            let file = input(path, first_index + 1);
+            if is_video(path) {
+                let mut request = bot
+                    .send_video(chat_id, file)
                     .caption(caption)
-                    .await
-                    .map(|_| ())
+                    .supports_streaming(true);
+                if let Some(info) = info {
+                    request = request
+                        .width(info.width as u32)
+                        .height(info.height as u32)
+                        .duration(info.duration.ceil() as u32);
+                }
+                request.await.map(|_| ())
             } else {
                 bot.send_photo(chat_id, file)
                     .caption(caption)
@@ -1301,10 +1341,15 @@ async fn send_instagram_batch(
                     .map(|_| ())
             }
         } else {
-            let media = paths.iter().enumerate().map(|(offset, path)| {
+            let media = slides.iter().enumerate().map(|(offset, (path, info))| {
                 let file = input(path, first_index + offset + 1);
                 if is_video(path) {
-                    let video = InputMediaVideo::new(file);
+                    let mut video = InputMediaVideo::new(file).supports_streaming(true);
+                    if let Some(info) = info {
+                        video.width = info.width.try_into().ok();
+                        video.height = info.height.try_into().ok();
+                        video.duration = (info.duration.ceil() as u64).try_into().ok();
+                    }
                     InputMedia::Video(if offset == 0 {
                         video.caption(caption)
                     } else {
@@ -1354,6 +1399,7 @@ async fn download_instagram_post_and_send(
             .build()
             .map_err(|e| format!("Cannot create Instagram client: {e}"))?;
         let items = instagram_post::fetch(&client, url, std::future::ready(())).await?;
+        let limit = telegram_upload_limit(bot);
         let mut paths = Vec::with_capacity(items.len());
         for (index, item) in items.iter().enumerate() {
             bot.edit_message_text(
@@ -1364,13 +1410,15 @@ async fn download_instagram_post_and_send(
             .await
             .ok();
             let path = work_dir.join(item.filename(index + 1));
-            item.download(&client, &path).await?;
+            item.download(&client, &path, Some(limit))
+                .await
+                .map_err(|e| format!("Instagram item {}: {e}", index + 1))?;
             paths.push(path);
         }
         bot.edit_message_text(chat_id, status_msg_id, "Sending post...")
             .await
             .ok();
-        send_instagram_carousel(bot, chat_id, &paths, 0, url, telegram_upload_limit(bot)).await
+        send_instagram_carousel(bot, chat_id, &paths, &mut 0, url, limit).await
     }
     .await;
 
@@ -1980,7 +2028,8 @@ async fn download_instagram_profile_and_send(
             let mut last_error = None;
             let mut failed_posts = 0_usize;
 
-            for (post_index, post_url) in media.posts.iter().enumerate() {
+            let limit = telegram_upload_limit(bot);
+            'posts: for (post_index, post_url) in media.posts.iter().enumerate() {
                 bot.edit_message_text(
                     chat_id,
                     status_msg_id,
@@ -2001,7 +2050,7 @@ async fn download_instagram_profile_and_send(
                         }
                         Err(error) => {
                             log::warn!("Skipping Instagram profile post {post_url}: {error}");
-                            last_error = Some(error);
+                            last_error = Some(format!("Post {}: {error}", post_index + 1));
                             failed_posts += 1;
                             continue;
                         }
@@ -2021,34 +2070,29 @@ async fn download_instagram_profile_and_send(
                     )
                     .await
                     .ok();
-                    let response = client
-                        .get(photo_url)
-                        .header(reqwest::header::REFERER, "https://www.instagram.com/")
-                        .send()
-                        .await
-                        .map_err(|e| format!("Cannot download Instagram photo: {e}"))?;
-                    let status = response.status();
-                    if !status.is_success() {
-                        return Err(format!("Instagram photo returned HTTP {status}"));
-                    }
-                    let bytes = response
-                        .bytes()
-                        .await
-                        .map_err(|e| format!("Cannot read Instagram photo: {e}"))?;
                     let path = work_dir.join(format!(
                         "photo-{post_index:05}-{shortcode}-{photo_index:02}.jpg"
                     ));
-                    tokio::fs::write(&path, bytes)
-                        .await
-                        .map_err(|e| format!("Cannot save Instagram photo: {e}"))?;
+                    let item = instagram_post::Item { url: photo_url.clone(), video: false };
+                    if let Err(error) = item.download(&client, &path, Some(limit)).await {
+                        failed_posts += 1;
+                        last_error = Some(format!("Post {}, photo {}: {error}", post_index + 1, photo_index + 1));
+                        continue 'posts;
+                    }
                     paths.push(path);
                 }
 
                 bot.edit_message_text(chat_id, status_msg_id, "Sending photos...")
                     .await
                     .ok();
-                send_instagram_carousel(bot, chat_id, &paths, sent_photos, post_url, telegram_upload_limit(bot)).await?;
-                sent_photos += paths.len();
+                if let Err(error) = send_instagram_carousel(
+                    bot, chat_id, &paths, &mut sent_photos, post_url, limit,
+                ).await {
+                    return Err(format!(
+                        "Profile stopped at post {}/{} after sending {sent_photos} photos: {error}",
+                        post_index + 1, media.posts.len()
+                    ));
+                }
             }
 
             if sent_photos == 0 {
@@ -2283,6 +2327,11 @@ async fn notify_error(message: &str) {
 }
 
 async fn post_alert(url: &str, message: &str) {
+    let (level, summary) = deliver_alert(url, message).await;
+    log::log!(level, "{summary}");
+}
+
+async fn deliver_alert(url: &str, message: &str) -> (log::Level, String) {
     let body = serde_json::json!({ "msg": message, "url": "" });
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -2290,14 +2339,15 @@ async fn post_alert(url: &str, message: &str) {
     {
         Ok(client) => client,
         Err(_) => {
-            log::warn!("Failed to build alert webhook client");
-            return;
+            return (
+                log::Level::Warn,
+                "Failed to build alert webhook client".into(),
+            );
         }
     };
 
     let result = client.post(url).json(&body).send().await;
-    let (level, summary) = alert_log_summary(result);
-    log::log!(level, "{summary}");
+    alert_log_summary(result)
 }
 
 fn alert_log_summary(result: reqwest::Result<reqwest::Response>) -> (log::Level, String) {

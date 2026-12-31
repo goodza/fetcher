@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use uuid::Uuid;
@@ -8,9 +9,32 @@ use super::{mark_job_downloading, mark_job_failed, mark_job_ready, ApiState, Fil
 
 const INSTAGRAM_AUTH_ALERT: &str = "ERROR Fetcher media API: Instagram authentication failed. Check the Firefox login and refresh Instagram cookies.";
 
+const AUTH_ALERT_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+
+// Reserve before delivery so concurrent requests and webhook failures cannot
+// cause a burst. Never hold the lock over network I/O.
+fn reserve_auth_alert(last: &Mutex<Option<Instant>>, now: Instant) -> bool {
+    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|time| now.saturating_duration_since(time) < AUTH_ALERT_COOLDOWN) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
 async fn alert_instagram_auth() {
-    if !crate::cancel::is_cancelled() {
-        crate::notify_error(INSTAGRAM_AUTH_ALERT).await;
+    static LAST_ALERT: Mutex<Option<Instant>> = Mutex::new(None);
+    let Ok(url) = std::env::var("ALERT_URL") else {
+        return;
+    };
+    if url.trim().is_empty()
+        || crate::cancel::is_cancelled()
+        || !reserve_auth_alert(&LAST_ALERT, Instant::now())
+    {
+        return;
+    }
+    if let (log::Level::Warn, summary) = crate::deliver_alert(&url, INSTAGRAM_AUTH_ALERT).await {
+        log::warn!("{summary}");
     }
 }
 
@@ -396,7 +420,7 @@ async fn instagram_post_files(
         }
         let name = item.filename(files.len() + 1);
         let path = work_dir.join(&name);
-        item.download(client, &path).await?;
+        item.download(client, &path, None).await?;
         files.push(ProducedFile {
             path,
             name,
@@ -496,7 +520,7 @@ async fn instagram_profile_files(
                                 url: photo_url.clone(),
                                 video: false,
                             }
-                            .download(&state.http, &path)
+                            .download(&state.http, &path, None)
                             .await?;
                             files.push(ProducedFile {
                                 path,
@@ -548,7 +572,7 @@ async fn instagram_profile_files(
 
 fn instagram_login_error(stderr: &[u8]) -> bool {
     let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-    [
+    const MARKERS: &[&str] = &[
         "login_required",
         "login required",
         "login is required",
@@ -557,9 +581,12 @@ fn instagram_login_error(stderr: &[u8]) -> bool {
         "challenge_required",
         "checkpoint_required",
         "cookies are no longer valid",
-    ]
-    .iter()
-    .any(|marker| text.contains(marker))
+    ];
+    text.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix("error: [instagram]")
+            .is_some_and(|message| MARKERS.iter().any(|marker| message.contains(marker)))
+    })
 }
 
 async fn download_file(
@@ -658,10 +685,35 @@ fn sanitize_error(error: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn auth_alert_reservation_is_atomic_and_expires() {
+        let last = Mutex::new(None);
+        let now = Instant::now();
+        std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..16)
+                .map(|_| scope.spawn(|| reserve_auth_alert(&last, now)))
+                .collect();
+            assert_eq!(
+                callers
+                    .into_iter()
+                    .map(|t| t.join().unwrap())
+                    .filter(|won| *won)
+                    .count(),
+                1
+            );
+        });
+        assert!(!reserve_auth_alert(
+            &last,
+            now + AUTH_ALERT_COOLDOWN - Duration::from_millis(1)
+        ));
+        assert!(reserve_auth_alert(&last, now + AUTH_ALERT_COOLDOWN));
+    }
+
     #[tokio::test]
     async fn instagram_auth_webhook_contains_only_fixed_guidance() {
         let (url, server) = crate::media_status_tests::mock_api(1);
-        crate::post_alert(url.as_str(), INSTAGRAM_AUTH_ALERT).await;
+        let (level, _) = crate::deliver_alert(url.as_str(), INSTAGRAM_AUTH_ALERT).await;
+        assert_eq!(level, log::Level::Info);
         let requests = server.join().unwrap();
         let body: serde_json::Value = serde_json::from_slice(&requests[0].1).unwrap();
         assert_eq!(
@@ -673,7 +725,16 @@ mod tests {
     #[test]
     fn reel_alerts_require_login_evidence() {
         assert!(instagram_login_error(b"ERROR: [Instagram] Login required"));
-        assert!(instagram_login_error(b"ERROR: checkpoint_required"));
+        assert!(instagram_login_error(
+            b"ERROR: [instagram] id: checkpoint_required"
+        ));
+        assert!(!instagram_login_error(b"ERROR: checkpoint_required"));
+        assert!(!instagram_login_error(
+            b"WARNING: [Instagram] login required\nERROR: [Instagram] unavailable"
+        ));
+        assert!(!instagram_login_error(
+            b"ERROR: [youtube] Log in to continue"
+        ));
         assert!(!instagram_login_error(
             b"ERROR: HTTP Error 429: Too Many Requests"
         ));

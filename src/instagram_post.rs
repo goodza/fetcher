@@ -21,7 +21,12 @@ impl Item {
         }
     }
 
-    pub async fn download(&self, client: &Client, path: &Path) -> Result<(), String> {
+    pub async fn download(
+        &self,
+        client: &Client,
+        path: &Path,
+        max_bytes: Option<u64>,
+    ) -> Result<(), String> {
         // Signed CDN URLs need no session cookies. Keep them out of error messages.
         cancel::run(async {
             let mut response = client
@@ -46,6 +51,17 @@ impl Item {
             {
                 return Err("Instagram returned a page instead of media".into());
             }
+            let check_size = |size: u64| {
+                if let Some(limit) = max_bytes.filter(|&limit| size > limit) {
+                    return Err(format!(
+                        "Media exceeds the upload limit ({limit} bytes) and cannot be sent intact."
+                    ));
+                }
+                Ok(())
+            };
+            if let Some(length) = response.content_length() {
+                check_size(length)?;
+            }
             let mut file = tokio::fs::File::create(path)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -55,8 +71,9 @@ impl Item {
                 .await
                 .map_err(|_| "Cannot read Instagram media")?
             {
+                size += chunk.len() as u64;
+                check_size(size)?;
                 file.write_all(&chunk).await.map_err(|e| e.to_string())?;
-                size += chunk.len();
             }
             if size == 0 {
                 return Err("Instagram returned empty media".into());
@@ -244,6 +261,58 @@ pub async fn fetch(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    async fn download_response(
+        response: &str,
+        path: &Path,
+        limit: Option<u64>,
+    ) -> Result<(), String> {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let item = Item {
+            url: format!("http://{}/?secret", listener.local_addr().unwrap()),
+            video: true,
+        };
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+            socket
+                .write_all(format!("HTTP/1.1 200 OK\r\n{response}").as_bytes())
+                .await
+                .unwrap();
+        };
+        let client = Client::builder().no_proxy().build().unwrap();
+        tokio::join!(serve, item.download(&client, path, limit)).1
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_content_length_before_creating_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("video.mp4");
+        let error = download_response("Content-Length: 6\r\n\r\n", &path, Some(5))
+            .await
+            .unwrap_err();
+        assert!(error.contains("exceeds"));
+        assert!(!error.contains("secret"));
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn streamed_limit_is_cumulative_inclusive_and_optional() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("video.mp4");
+        let response = "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n";
+        let error = download_response(response, &path, Some(5))
+            .await
+            .unwrap_err();
+        assert!(error.contains("exceeds"));
+        assert!(std::fs::metadata(&path).unwrap().len() <= 5);
+        for limit in [Some(6), None] {
+            download_response(response, &path, limit).await.unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"abcdef");
+        }
+    }
 
     #[test]
     fn distinguish_login_failures_from_other_media_errors() {

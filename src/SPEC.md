@@ -25,6 +25,8 @@ The positive configured semaphore limit caps active work shared with the media A
 
 ## Media extraction and delivery
 
+For individual and profile Instagram Reels, prefer 1080×1920 VP9 with the best available audio, merging separate streams into MP4. Fall back to the best combined MP4 before selecting a silent 1080×1920 VP9 stream. Telegram and API video preparation still convert VP9 to H.264.
+
 For Instagram single photos, accept yt-dlp's best thumbnail only for a matching, format-less single post, never a video/playlist cover. Fall back to embed and canonical-page JSON payloads for photos/carousels, preserve order, deduplicate URLs, select the largest available image, and skip video children. Send photos individually or in groups of at most ten; Telegram RetryAfter responses allow up to four send attempts with the requested delay plus one second.
 
 For profiles, collect canonical links throughout browser scrolling, deduplicated by shortcode. Require six unchanged height/link rounds to consider the bottom stable; stop with an incomplete-list error if 600 rounds do not stabilize. A login redirect is an error. Download discovered Reels sequentially, combining multiple Reels with circle-open transitions and matching audio fades (at most 0.5 seconds, bounded by half the shortest clip); supply silence for missing audio. In a combined request, an absent media category is not by itself a failure. Photo posts that cannot be processed may be skipped, but reported failures after partial delivery produce an incomplete-result error rather than silent success.

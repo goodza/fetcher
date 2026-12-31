@@ -230,6 +230,19 @@ impl DownloadKind {
                 "mp4",
             ],
             Self::YouTubeAudio => &["-x", "--audio-format", "mp3"],
+            // Instagram labels VP9 as vp09.* or vp9. Prefer a complete MP4
+            // over a silent DASH stream when no separate audio is available.
+            Self::InstagramReel => &[
+                "-f",
+                concat!(
+                    "bv[width=1080][height=1920][vcodec~='^vp0?9']+ba/",
+                    "b[width=1080][height=1920][vcodec~='^vp0?9']/",
+                    "b[ext=mp4]/",
+                    "bv[width=1080][height=1920][vcodec~='^vp0?9']",
+                ),
+                "--merge-output-format",
+                "mp4",
+            ],
             Self::InstagramPost | Self::InstagramProfilePhotos => &[],
             _ => &["-f", "b[ext=mp4]"],
         }
@@ -3410,10 +3423,14 @@ mod tests {
     }
 
     #[test]
-    fn instagram_download_args_request_premerged_mp4_without_warning() {
+    fn instagram_reels_prefer_portrait_vp9_with_audio_and_keep_mp4_fallback() {
+        let args = DownloadKind::InstagramReel.format_args();
+        assert_eq!(args[0], "-f");
+        assert_eq!(&args[2..], &["--merge-output-format", "mp4"]);
+        let portrait = "[width=1080][height=1920][vcodec~='^vp0?9']";
         assert_eq!(
-            DownloadKind::InstagramReel.format_args(),
-            &["-f", "b[ext=mp4]"]
+            args[1],
+            format!("bv{portrait}+ba/b{portrait}/b[ext=mp4]/bv{portrait}")
         );
     }
 

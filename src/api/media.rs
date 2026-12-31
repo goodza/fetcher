@@ -6,6 +6,14 @@ use uuid::Uuid;
 
 use super::{mark_job_downloading, mark_job_failed, mark_job_ready, ApiState, FileEntry};
 
+const INSTAGRAM_AUTH_ALERT: &str = "ERROR Fetcher media API: Instagram authentication failed. Check the Firefox login and refresh Instagram cookies.";
+
+async fn alert_instagram_auth() {
+    if !crate::cancel::is_cancelled() {
+        crate::notify_error(INSTAGRAM_AUTH_ALERT).await;
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum MediaKind {
@@ -378,7 +386,7 @@ async fn instagram_post_files(
     request: &ValidatedRequest,
     work_dir: &Path,
 ) -> Result<Vec<ProducedFile>, String> {
-    let items = crate::instagram_post::fetch(client, &request.url).await?;
+    let items = crate::instagram_post::fetch(client, &request.url, alert_instagram_auth()).await?;
     let mut files = Vec::new();
     for item in items {
         if (request.kind == MediaKind::Photos && item.video)
@@ -427,7 +435,14 @@ async fn instagram_profile_files(
     );
     let downloading_both = matches!(request.kind, MediaKind::ProfileBoth);
     let media =
-        crate::gather_instagram_profile_media_urls(username, include_reels, include_photos).await?;
+        crate::gather_instagram_profile_media_urls(username, include_reels, include_photos).await;
+    if media
+        .as_ref()
+        .is_err_and(|error| error == crate::INSTAGRAM_LOGIN_REDIRECT)
+    {
+        alert_instagram_auth().await;
+    }
+    let media = media?;
     let mut files = Vec::new();
 
     if include_reels {
@@ -531,6 +546,22 @@ async fn instagram_profile_files(
     Ok(files)
 }
 
+fn instagram_login_error(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    [
+        "login_required",
+        "login required",
+        "login is required",
+        "redirected to the login page",
+        "log in to",
+        "challenge_required",
+        "checkpoint_required",
+        "cookies are no longer valid",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
 async fn download_file(
     url: &str,
     output: &Path,
@@ -547,15 +578,28 @@ async fn download_file(
     if crate::cancel::is_cancelled() {
         return Err("Download cancelled".into());
     }
-    let status = crate::cookie_refresh::run_with_retry(use_cookies, || async {
+    let instagram = crate::instagram_reel_shortcode(url).is_some();
+    let (status, login_error) = crate::cookie_refresh::run_with_retry(use_cookies, || async {
         let mut command = download_command(url, output, format_args, metadata_args, use_cookies);
+        if instagram {
+            let result = crate::process::run_output(&mut command, None)
+                .await
+                .map_err(|error| format!("Failed to run yt-dlp: {error}"))?;
+            return Ok((
+                result.status,
+                (result.status, instagram_login_error(&result.stderr)),
+            ));
+        }
         let status = crate::process::run_status(&mut command)
             .await
             .map_err(|error| format!("Failed to run yt-dlp: {error}"))?;
-        Ok::<_, String>((status, status))
+        Ok::<_, String>((status, (status, false)))
     })
     .await?;
     if !status.success() {
+        if login_error {
+            alert_instagram_auth().await;
+        }
         return Err("yt-dlp exited with an error".into());
     }
     Ok(())
@@ -613,6 +657,28 @@ fn sanitize_error(error: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn instagram_auth_webhook_contains_only_fixed_guidance() {
+        let (url, server) = crate::media_status_tests::mock_api(1);
+        crate::post_alert(url.as_str(), INSTAGRAM_AUTH_ALERT).await;
+        let requests = server.join().unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].1).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"msg": INSTAGRAM_AUTH_ALERT, "url": ""})
+        );
+    }
+
+    #[test]
+    fn reel_alerts_require_login_evidence() {
+        assert!(instagram_login_error(b"ERROR: [Instagram] Login required"));
+        assert!(instagram_login_error(b"ERROR: checkpoint_required"));
+        assert!(!instagram_login_error(
+            b"ERROR: HTTP Error 429: Too Many Requests"
+        ));
+        assert!(!instagram_login_error(b"ERROR: Video unavailable"));
+    }
 
     #[tokio::test]
     #[ignore = "requires live Instagram cookies and the six-video post"]

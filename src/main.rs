@@ -31,6 +31,8 @@ const MAX_DOWNLOAD_MENUS: usize = 1_024;
 const REEL_TRANSITION_SECONDS: f64 = 0.5;
 pub(crate) const NO_INSTAGRAM_PROFILE_PHOTO_POSTS: &str =
     "No photo posts were found on this Instagram profile";
+const INSTAGRAM_LOGIN_REDIRECT: &str =
+    "Instagram opened the login page; refresh the Instagram cookies.txt session";
 pub(crate) const NO_INSTAGRAM_POST_PHOTOS: &str = "No photos were found in this Instagram post; it may be unavailable, private, video-only, or require fresh cookies";
 pub(crate) const EMPTY_INSTAGRAM_PROFILE: &str =
     "This Instagram profile has no downloadable Reels or photos";
@@ -1351,7 +1353,7 @@ async fn download_instagram_post_and_send(
             .connect_timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| format!("Cannot create Instagram client: {e}"))?;
-        let items = instagram_post::fetch(&client, url).await?;
+        let items = instagram_post::fetch(&client, url, std::future::ready(())).await?;
         let mut paths = Vec::with_capacity(items.len());
         for (index, item) in items.iter().enumerate() {
             bot.edit_message_text(
@@ -1520,9 +1522,7 @@ async fn scrape_instagram_profile_urls(
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
         if page_url.contains("/accounts/login") {
-            return Err(
-                "Instagram opened the login page; refresh the Instagram cookies.txt session".into(),
-            );
+            return Err(INSTAGRAM_LOGIN_REDIRECT.into());
         }
 
         let before = urls.len();
@@ -2279,6 +2279,10 @@ async fn notify_error(message: &str) {
         }
     };
 
+    post_alert(&url, message).await;
+}
+
+async fn post_alert(url: &str, message: &str) {
     let body = serde_json::json!({ "msg": message, "url": "" });
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -2291,7 +2295,7 @@ async fn notify_error(message: &str) {
         }
     };
 
-    let result = client.post(&url).json(&body).send().await;
+    let result = client.post(url).json(&body).send().await;
     let (level, summary) = alert_log_summary(result);
     log::log!(level, "{summary}");
 }

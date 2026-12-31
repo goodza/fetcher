@@ -142,13 +142,48 @@ fn parse_post(data: &Value, code: &str) -> Result<Vec<Item>, String> {
         .collect()
 }
 
-async fn info(client: &Client, id: u64) -> Option<Value> {
-    let cookies = instagram_cookie_header()?;
-    if !cookies
-        .split("; ")
-        .any(|pair| pair.starts_with("sessionid="))
+#[derive(Debug, PartialEq)]
+enum InfoError {
+    Authentication,
+    Unavailable,
+}
+
+fn decode_info(status: reqwest::StatusCode, path: &str, body: &[u8]) -> Result<Value, InfoError> {
+    if status == reqwest::StatusCode::UNAUTHORIZED
+        || ["/accounts/login", "/challenge", "/checkpoint"]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
     {
-        return None;
+        return Err(InfoError::Authentication);
+    }
+    if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(InfoError::Unavailable);
+    }
+    let data: Value = serde_json::from_slice(body).map_err(|_| InfoError::Unavailable)?;
+    if ["message", "error_type"].iter().any(|key| {
+        matches!(
+            data[*key].as_str(),
+            Some(
+                "login_required" | "challenge_required" | "checkpoint_required" | "user_logged_out"
+            )
+        )
+    }) || data["require_login"] == true
+    {
+        return Err(InfoError::Authentication);
+    }
+    if !status.is_success() || data["items"].as_array().is_none_or(Vec::is_empty) {
+        return Err(InfoError::Unavailable);
+    }
+    Ok(data)
+}
+
+async fn info(client: &Client, id: u64) -> Result<Value, InfoError> {
+    let cookies = instagram_cookie_header().ok_or(InfoError::Authentication)?;
+    if !cookies.split("; ").any(|pair| {
+        pair.strip_prefix("sessionid=")
+            .is_some_and(|id| !id.is_empty())
+    }) {
+        return Err(InfoError::Authentication);
     }
     let response = client
         .get(format!("https://www.instagram.com/api/v1/media/{id}/info/"))
@@ -157,30 +192,39 @@ async fn info(client: &Client, id: u64) -> Option<Value> {
         .header("X-IG-App-ID", "936619743392459")
         .send()
         .await
-        .ok()?
-        .error_for_status()
-        .ok()?;
-    let data: Value = serde_json::from_slice(&response.bytes().await.ok()?).ok()?;
-    data["items"].as_array()?.first()?;
-    Some(data)
+        .map_err(|_| InfoError::Unavailable)?;
+    let status = response.status();
+    let path = response.url().path().to_owned();
+    let body = response.bytes().await.map_err(|_| InfoError::Unavailable)?;
+    decode_info(status, &path, &body)
 }
 
-pub async fn fetch(client: &Client, url: &str) -> Result<Vec<Item>, String> {
+pub async fn fetch(
+    client: &Client,
+    url: &str,
+    on_auth_failure: impl std::future::Future<Output = ()>,
+) -> Result<Vec<Item>, String> {
     let code = instagram_post_shortcode(url).ok_or("Invalid Instagram post URL")?;
     cookie_refresh::refresh_if_configured().await;
     if let Some(id) = media_id(code) {
         let data = cancel::run(async {
             let started = Instant::now();
             let result = info(client, id).await;
-            if result.is_none() && cookie_refresh::refresh_after_error(started).await {
+            if result.is_err() && cookie_refresh::refresh_after_error(started).await {
                 return info(client, id).await;
             }
             result
         })
         .await
         .map_err(|_| "Download cancelled")?;
-        if let Some(data) = data {
-            return parse_post(&data, code);
+        match data {
+            Ok(data) => return parse_post(&data, code),
+            Err(InfoError::Authentication) => {
+                cancel::run(on_auth_failure)
+                    .await
+                    .map_err(|_| "Download cancelled")?;
+            }
+            Err(InfoError::Unavailable) => {}
         }
     }
     let (_, photos) = crate::fetch_instagram_post_photo_urls(client, url).await.map_err(|error| {
@@ -200,6 +244,31 @@ pub async fn fetch(client: &Client, url: &str) -> Result<Vec<Item>, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn distinguish_login_failures_from_other_media_errors() {
+        use reqwest::StatusCode as Status;
+        let login = br#"{"message":"login_required","status":"fail"}"#;
+        for (status, path, body) in [
+            (Status::UNAUTHORIZED, "/", &b""[..]),
+            (Status::OK, "/accounts/login/", b"<html>"),
+            (Status::FORBIDDEN, "/", login),
+            (Status::OK, "/", br#"{"error_type":"challenge_required"}"#),
+        ] {
+            assert_eq!(
+                decode_info(status, path, body),
+                Err(InfoError::Authentication)
+            );
+        }
+        for status in [Status::TOO_MANY_REQUESTS, Status::BAD_GATEWAY] {
+            assert_eq!(decode_info(status, "/", login), Err(InfoError::Unavailable));
+        }
+        assert_eq!(
+            decode_info(Status::FORBIDDEN, "/", br#"{"message":"private"}"#),
+            Err(InfoError::Unavailable)
+        );
+        assert!(decode_info(Status::OK, "/", br#"{"items":[{"code":"X"}]}"#).is_ok());
+    }
 
     #[test]
     fn shortcode_conversion() {

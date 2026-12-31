@@ -36,6 +36,8 @@ Media production reuses the root helpers and platform rules owned by `fetcher-bo
 
 ## Configuration and verification
 
+The media API reports persistent Instagram login failures through Fetcher's existing `ALERT_URL` webhook. For posts the alert precedes public photo fallback, which can still succeed. Reel downloads use the final yt-dlp attempt and profile discovery detects login redirects. The alert contains a fixed message without cookies, chat identifiers, URLs or upstream error bodies. Hermes auto-fetch stays silent on failure.
+
 `MEDIA_API_TOKEN_FILE`, `MEDIA_API_TOKEN`, and `MEDIA_API_LISTEN_ADDR` configure the API. If an API token is configured, listener bind and configuration failures stop startup; otherwise startup continues with the API disabled. Each started API download appends its kind and URL to `download_links.log` with user `api`, matching bot troubleshooting logging.
 
 Router and helper unit tests cover bearer auth, request validation, body limits, job cap/expiry/delete, streamed file headers, sanitized errors, yt-dlp argument ordering before `-- URL`, and offline cancellation using fake yt-dlp/ffprobe/ffmpeg/ChromeDriver commands; cancellation tests verify descendant termination, WebDriver session deletion, job-directory cleanup, and shared-permit release without starting Telegram or live tools. Live platform extraction and real proxy/TLS checks remain outside the automated suite.

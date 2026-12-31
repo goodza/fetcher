@@ -147,6 +147,19 @@ impl DownloadKind {
         )
     }
 
+    fn preserves_vp9(self) -> bool {
+        matches!(self, Self::InstagramReel | Self::YouTubeShort)
+    }
+
+    fn for_menu_url(self, url: &str) -> Self {
+        // The shared YouTube video button only stores the menu ID.
+        if matches!(self, Self::YouTubeVideo) && YT_SHORTS_RE.is_match(url) {
+            Self::YouTubeShort
+        } else {
+            self
+        }
+    }
+
     fn is_youtube(self) -> bool {
         matches!(
             self,
@@ -223,9 +236,23 @@ impl DownloadKind {
             ],
             // Prefer actual H.264/AAC codecs, not just MP4 (which may contain AV1).
             // Keep other codecs as fallbacks when compatible streams are absent.
-            Self::YouTubeShort | Self::YouTubeVideo => &[
+            Self::YouTubeVideo => &[
                 "-f",
                 "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[vcodec^=avc1][acodec^=mp4a]/bestvideo[vcodec^=avc1]+bestaudio/bestvideo+bestaudio/best",
+                "--merge-output-format",
+                "mp4",
+            ],
+            Self::YouTubeShort => &[
+                "-f",
+                concat!(
+                    "bv[vcodec~='^vp0?9']+ba[acodec^=mp4a]/",
+                    "bv[vcodec~='^vp0?9']+ba/b[vcodec~='^vp0?9']/",
+                    "bv[vcodec^=avc1]+ba[acodec^=mp4a]/b[vcodec^=avc1][acodec^=mp4a]/",
+                    "bv[vcodec^=avc1]+ba/b[vcodec^=avc1]/bv+ba/b",
+                ),
+                "--format-sort-force",
+                "-S",
+                "res,proto",
                 "--merge-output-format",
                 "mp4",
             ],
@@ -2054,6 +2081,7 @@ async fn handle_callback_query(
         return Ok(());
     };
 
+    let kind = kind.for_menu_url(&url);
     bot.answer_callback_query(q.id.clone()).await?;
     if kind.is_youtube() {
         // Keep the menu so subtitles and media can be downloaded independently.
@@ -2656,7 +2684,7 @@ async fn send_video_with_document_fallback(
         .supports_streaming(true);
     // Telegram may report VP9 as a zero-duration 320x320 video. Probe the
     // actual upload so split files get their own duration.
-    if matches!(kind, DownloadKind::InstagramReel) {
+    if kind.preserves_vp9() {
         match probe_reel_media(path).await {
             Ok(info) => {
                 request = request
@@ -2664,7 +2692,7 @@ async fn send_video_with_document_fallback(
                     .height(info.height as u32)
                     .duration(info.duration.ceil() as u32);
             }
-            Err(error) => log::warn!("Could not set Reel upload metadata: {error}"),
+            Err(error) => log::warn!("Could not set video upload metadata: {error}"),
         }
     }
     if let Some(thumbnail) = thumbnail.as_ref() {
@@ -2735,8 +2763,7 @@ pub(crate) async fn prepare_video_for_telegram(
         .unwrap_or_else(|| Path::new("."))
         .join(format!("telegram-{}.mp4", Uuid::new_v4()));
 
-    let copy_video = video_codec == "h264"
-        || (video_codec == "vp9" && matches!(kind, DownloadKind::InstagramReel));
+    let copy_video = video_codec == "h264" || (video_codec == "vp9" && kind.preserves_vp9());
     let mut cmd = tokio::process::Command::new("ffmpeg");
     cmd.args(["-y", "-i"])
         .arg(path)
@@ -2912,7 +2939,7 @@ async fn send_video(
     status_msg_id: Option<MessageId>,
 ) -> Result<(), String> {
     if let Some(msg_id) = status_msg_id {
-        let status = if matches!(kind, DownloadKind::InstagramReel) {
+        let status = if kind.preserves_vp9() {
             "Preparing video…"
         } else {
             "Converting…"
@@ -3031,8 +3058,11 @@ async fn split_media(
         "copy",
         "-reset_timestamps",
         "1",
-        pattern.to_str().unwrap(),
     ]);
+    if ext == "mp4" {
+        split_command.args(["-segment_format_options", "movflags=+faststart"]);
+    }
+    split_command.arg(&pattern);
     let status = process::run_status(&mut split_command)
         .await
         .map_err(|e| format!("Failed to run ffmpeg: {e}"))?;
@@ -3474,18 +3504,37 @@ mod tests {
     }
 
     #[test]
-    fn youtube_video_and_shorts_prefer_h264_aac_with_fallback() {
-        for kind in [DownloadKind::YouTubeVideo, DownloadKind::YouTubeShort] {
-            assert_eq!(
-                kind.format_args(),
-                &[
-                    "-f",
-                    "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[vcodec^=avc1][acodec^=mp4a]/bestvideo[vcodec^=avc1]+bestaudio/bestvideo+bestaudio/best",
-                    "--merge-output-format",
-                    "mp4"
-                ]
-            );
-        }
+    fn youtube_video_prefers_h264_aac_with_fallback() {
+        let kind = DownloadKind::YouTubeVideo;
+        assert_eq!(
+            kind.format_args(),
+            &[
+                "-f",
+                "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[vcodec^=avc1][acodec^=mp4a]/bestvideo[vcodec^=avc1]+bestaudio/bestvideo+bestaudio/best",
+                "--merge-output-format",
+                "mp4"
+            ]
+        );
+    }
+
+    #[test]
+    fn youtube_menu_preserves_shorts_video_policy_only_for_video() {
+        let short = "https://www.youtube.com/shorts/UmKnWP6WSOA";
+        let (video, _) = parse_youtube_download_callback("ytv:test").unwrap();
+        let kind = video.for_menu_url(short);
+        assert!(matches!(kind, DownloadKind::YouTubeShort));
+        let args = kind.format_args();
+        assert!(args[1].starts_with("bv[vcodec~='^vp0?9']+ba[acodec^=mp4a]/"));
+        assert!(args[1].contains("bv[vcodec^=avc1]"));
+        assert!(args.contains(&"res,proto"));
+        assert!(matches!(
+            video.for_menu_url("https://youtube.com/watch?v=UmKnWP6WSOA"),
+            DownloadKind::YouTubeVideo
+        ));
+        assert!(matches!(
+            DownloadKind::YouTubeAudio.for_menu_url(short),
+            DownloadKind::YouTubeAudio
+        ));
     }
 
     #[test]

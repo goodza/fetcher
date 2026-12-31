@@ -284,7 +284,7 @@ async fn video_file(
         link_kind.metadata_args(),
     )
     .await?;
-    let prepared = crate::prepare_video_for_telegram(&source).await?;
+    let prepared = crate::prepare_video_for_telegram(&source, link_kind).await?;
     let final_path = work_dir.join("video.mp4");
     tokio::fs::rename(&prepared, &final_path)
         .await
@@ -447,7 +447,9 @@ async fn instagram_profile_files(
             }
             let combined = work_dir.join("combined-reels.mp4");
             crate::concatenate_videos(&videos, &combined).await?;
-            let prepared = crate::prepare_video_for_telegram(&combined).await?;
+            let prepared =
+                crate::prepare_video_for_telegram(&combined, crate::DownloadKind::InstagramReel)
+                    .await?;
             let final_path = work_dir.join("reels.mp4");
             tokio::fs::rename(&prepared, &final_path)
                 .await

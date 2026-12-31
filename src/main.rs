@@ -721,7 +721,16 @@ async fn download_and_send_media(
         .await?;
 
         if kind.is_inline_video() {
-            send_video(bot, chat_id, &tmp_path, &title, url, Some(status_msg_id)).await
+            send_video(
+                bot,
+                chat_id,
+                kind,
+                &tmp_path,
+                &title,
+                url,
+                Some(status_msg_id),
+            )
+            .await
         } else {
             bot.edit_message_text(chat_id, status_msg_id, kind.sending_message())
                 .await
@@ -1875,7 +1884,7 @@ async fn download_instagram_profile_and_send(
             bot.edit_message_text(chat_id, status_msg_id, "Sending Reels...")
                 .await
                 .ok();
-            send_video(bot, chat_id, &output, &format!("{username} reels"), url, None).await?;
+            send_video(bot, chat_id, DownloadKind::InstagramReel, &output, &format!("{username} reels"), url, None).await?;
         }
 
         if include_photos && !media.posts.is_empty() {
@@ -2634,6 +2643,7 @@ fn is_request_entity_too_large(error: &teloxide::RequestError) -> bool {
 async fn send_video_with_document_fallback(
     bot: &Bot,
     chat_id: ChatId,
+    kind: DownloadKind,
     path: &Path,
     file_name: String,
     caption: &str,
@@ -2644,6 +2654,19 @@ async fn send_video_with_document_fallback(
         .send_video(chat_id, video)
         .caption(caption)
         .supports_streaming(true);
+    // Telegram may report VP9 as a zero-duration 320x320 video. Probe the
+    // actual upload so split files get their own duration.
+    if matches!(kind, DownloadKind::InstagramReel) {
+        match probe_reel_media(path).await {
+            Ok(info) => {
+                request = request
+                    .width(info.width as u32)
+                    .height(info.height as u32)
+                    .duration(info.duration.ceil() as u32);
+            }
+            Err(error) => log::warn!("Could not set Reel upload metadata: {error}"),
+        }
+    }
     if let Some(thumbnail) = thumbnail.as_ref() {
         request = request
             .thumbnail(InputFile::file(thumbnail))
@@ -2699,7 +2722,10 @@ async fn probe_stream_codec(path: &Path, stream: &str) -> Result<Option<String>,
     Ok((!codec.is_empty()).then_some(codec))
 }
 
-pub(crate) async fn prepare_video_for_telegram(path: &Path) -> Result<PathBuf, String> {
+pub(crate) async fn prepare_video_for_telegram(
+    path: &Path,
+    kind: DownloadKind,
+) -> Result<PathBuf, String> {
     let video_codec = probe_stream_codec(path, "v:0")
         .await?
         .ok_or_else(|| "Downloaded file has no video stream".to_string())?;
@@ -2709,16 +2735,14 @@ pub(crate) async fn prepare_video_for_telegram(path: &Path) -> Result<PathBuf, S
         .unwrap_or_else(|| Path::new("."))
         .join(format!("telegram-{}.mp4", Uuid::new_v4()));
 
+    let copy_video = video_codec == "h264"
+        || (video_codec == "vp9" && matches!(kind, DownloadKind::InstagramReel));
     let mut cmd = tokio::process::Command::new("ffmpeg");
     cmd.args(["-y", "-i"])
         .arg(path)
         .args(["-map", "0:v:0", "-map", "0:a?", "-c:v"])
-        .arg(if video_codec == "h264" {
-            "copy"
-        } else {
-            "libx264"
-        });
-    if video_codec != "h264" {
+        .arg(if copy_video { "copy" } else { "libx264" });
+    if !copy_video {
         cmd.args([
             "-preset",
             "medium",
@@ -2881,24 +2905,28 @@ fn media_caption(context: Option<&str>, url: &str) -> String {
 async fn send_video(
     bot: &Bot,
     chat_id: ChatId,
+    kind: DownloadKind,
     path: &Path,
     title: &str,
     url: &str,
     status_msg_id: Option<MessageId>,
 ) -> Result<(), String> {
     if let Some(msg_id) = status_msg_id {
-        bot.edit_message_text(chat_id, msg_id, "Converting…")
-            .await
-            .ok();
+        let status = if matches!(kind, DownloadKind::InstagramReel) {
+            "Preparing video…"
+        } else {
+            "Converting…"
+        };
+        bot.edit_message_text(chat_id, msg_id, status).await.ok();
     }
     log::info!("Preparing video for Telegram: {}", path.display());
-    let prepared = prepare_video_for_telegram(path).await?;
+    let prepared = prepare_video_for_telegram(path, kind).await?;
     if let Some(msg_id) = status_msg_id {
         bot.edit_message_text(chat_id, msg_id, "Sending video...")
             .await
             .ok();
     }
-    let result = send_prepared_video(bot, chat_id, &prepared, title, url).await;
+    let result = send_prepared_video(bot, chat_id, kind, &prepared, title, url).await;
     let _ = tokio::fs::remove_file(prepared).await;
     result
 }
@@ -2906,6 +2934,7 @@ async fn send_video(
 async fn send_prepared_video(
     bot: &Bot,
     chat_id: ChatId,
+    kind: DownloadKind,
     path: &Path,
     title: &str,
     url: &str,
@@ -2920,7 +2949,7 @@ async fn send_prepared_video(
             "Sending streamable video with preview ({:.1}MB)",
             metadata.len() as f64 / 1024.0 / 1024.0
         );
-        send_video_with_document_fallback(bot, chat_id, path, format!("{title}.mp4"), url)
+        send_video_with_document_fallback(bot, chat_id, kind, path, format!("{title}.mp4"), url)
             .await
             .map_err(|error| format!("Telegram API error sending video: {error}"))?;
         return Ok(());
@@ -2934,7 +2963,7 @@ async fn send_prepared_video(
         } else {
             title.to_string()
         };
-        send_video_with_document_fallback(bot, chat_id, chunk, format!("{label}.mp4"), url)
+        send_video_with_document_fallback(bot, chat_id, kind, chunk, format!("{label}.mp4"), url)
             .await
             .map_err(|error| format!("Telegram API error on video chunk {}: {error}", i + 1))?;
     }

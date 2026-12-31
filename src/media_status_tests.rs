@@ -120,13 +120,64 @@ pub(super) fn mock_api(
 }
 
 #[tokio::test]
+#[ignore = "requires ffmpeg with libvpx-vp9 and ffprobe"]
+async fn vp9_reel_keeps_video_and_sends_explicit_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = fixture(dir.path(), "libvpx-vp9", "aac");
+    let reel = prepare_video_for_telegram(&input, DownloadKind::InstagramReel)
+        .await
+        .unwrap();
+    assert_eq!(
+        probe_stream_codec(&reel, "v:0").await.unwrap().as_deref(),
+        Some("vp9")
+    );
+    let other = prepare_video_for_telegram(&input, DownloadKind::YouTubeShort)
+        .await
+        .unwrap();
+    assert_eq!(
+        probe_stream_codec(&other, "v:0").await.unwrap().as_deref(),
+        Some("h264")
+    );
+
+    let (url, server) = mock_api(1);
+    let bot = Bot::new("123:test").set_api_url(url);
+    send_prepared_video(
+        &bot,
+        ChatId(123),
+        DownloadKind::InstagramReel,
+        &reel,
+        "test",
+        "reel",
+    )
+    .await
+    .unwrap();
+    let requests = server.join().unwrap();
+    assert!(requests[0].0.ends_with("/SendVideo"));
+    let body = String::from_utf8_lossy(&requests[0].1);
+    for (field, value) in [
+        ("width", "160"),
+        ("height", "120"),
+        ("duration", "1"),
+        ("supports_streaming", "true"),
+        ("thumbnail", "attach://"),
+    ] {
+        assert!(
+            body.contains(&format!("name=\"{field}\"\r\n\r\n{value}")),
+            "missing {field}"
+        );
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires ffmpeg and ffprobe"]
 async fn real_video_conversion_and_status_sequence() {
     for (video, audio) in [("libx264", "aac"), ("mpeg4", "libmp3lame")] {
         let dir = std::env::temp_dir().join(format!("fetcher-status-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let input = fixture(&dir, video, audio);
-        let prepared = prepare_video_for_telegram(&input).await.unwrap();
+        let prepared = prepare_video_for_telegram(&input, DownloadKind::YouTubeShort)
+            .await
+            .unwrap();
         assert_eq!(
             probe_stream_codec(&prepared, "v:0")
                 .await
@@ -148,6 +199,7 @@ async fn real_video_conversion_and_status_sequence() {
         send_video(
             &bot,
             ChatId(123),
+            DownloadKind::YouTubeShort,
             &input,
             "test",
             "https://youtube.com/shorts/test",
@@ -193,6 +245,7 @@ async fn conversion_error_does_not_announce_sending() {
     let result = send_video(
         &bot,
         ChatId(123),
+        DownloadKind::YouTubeShort,
         &missing,
         "test",
         "https://youtube.com/shorts/test",
